@@ -6,6 +6,7 @@ import makeWASocket, {
 	ALL_WA_PATCH_NAMES,
 	Browsers,
 	DisconnectReason,
+	downloadContentFromMessage,
 	downloadMediaMessage,
 	fetchLatestBaileysVersion,
 	generateMessageIDV2,
@@ -789,34 +790,66 @@ export class Account extends EventEmitter {
 		const spec = extractMediaSpec(unwrapped)
 		if (!spec) return undefined
 		if (spec.size && spec.size > MAX_MEDIA_BYTES) return undefined
-		if (!this.sock) return undefined
 
-		try {
-			const buf = await downloadMediaMessage(
-				m,
-				'buffer',
-				{},
-				{
-					logger: this.sockLogger as any,
-					reuploadRequest: this.sock.updateMediaMessage
+		let buf: Buffer | undefined
+		let kind = spec.kind
+		let mimetype = spec.mimetype
+		const mediaObj = spec.mediaObj
+
+		// Some view-once messages have a direct path and media key but no URL.
+		if (mediaObj?.mediaKey && (mediaObj.directPath || mediaObj.url)) {
+			try {
+				const stream = await downloadContentFromMessage(mediaObj, spec.kind)
+				const chunks: Buffer[] = []
+				let total = 0
+				for await (const chunk of stream) {
+					const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+					total += bytes.length
+					if (total > MAX_MEDIA_BYTES) break
+					chunks.push(bytes)
 				}
-			)
-			if (!buf || !buf.length || buf.length > MAX_MEDIA_BYTES) return undefined
-			fs.mkdirSync(this.mediaDir, { recursive: true })
-			const safeId = msgId.replace(/[^a-zA-Z0-9_-]/g, '_')
-			const ext = extFromMime(spec.mimetype, spec.originalName, spec.kind)
-			const fileName = `${safeId}.${ext}`
-			fs.writeFileSync(path.join(this.mediaDir, fileName), buf)
-			return {
-				kind: spec.kind,
-				fileName,
-				mimetype: spec.mimetype,
-				originalName: spec.originalName,
-				size: buf.length,
-				ptt: spec.ptt
+				if (total > 0 && total <= MAX_MEDIA_BYTES) buf = Buffer.concat(chunks)
+			} catch (e) {
+				this.sockLogger?.warn({ err: String(e), msgId }, 'direct media download failed')
 			}
-		} catch {
-			return undefined
+		}
+
+		if (!buf && this.sock) {
+			try {
+				const downloaded = await downloadMediaMessage(
+					{ ...m, message: unwrapped },
+					'buffer',
+					{},
+					{
+						logger: this.sockLogger as any,
+						reuploadRequest: this.sock.updateMediaMessage
+					}
+				)
+				if (downloaded?.length && downloaded.length <= MAX_MEDIA_BYTES) buf = downloaded
+			} catch (e) {
+				this.sockLogger?.warn({ err: String(e), msgId }, 'media download failed')
+			}
+		}
+
+		// The embedded thumbnail is the only available image on some companion devices.
+		if (!buf && kind === 'image' && mediaObj?.jpegThumbnail?.length) {
+			buf = Buffer.from(mediaObj.jpegThumbnail)
+			mimetype = 'image/jpeg'
+		}
+
+		if (!buf?.length || buf.length > MAX_MEDIA_BYTES) return undefined
+		fs.mkdirSync(this.mediaDir, { recursive: true })
+		const safeId = msgId.replace(/[^a-zA-Z0-9_-]/g, '_')
+		const ext = extFromMime(mimetype, spec.originalName, kind)
+		const fileName = `${safeId}.${ext}`
+		fs.writeFileSync(path.join(this.mediaDir, fileName), buf)
+		return {
+			kind,
+			fileName,
+			mimetype,
+			originalName: spec.originalName,
+			size: buf.length,
+			ptt: spec.ptt
 		}
 	}
 
@@ -1098,7 +1131,11 @@ const IGNORED_KINDS = new Set(['pollUpdateMessage', 'keepInChatMessage', 'encRea
 function unwrapMessage(msg: any): { inner: any; isViewOnce: boolean } {
 	let cur = msg
 	let isViewOnce = false
-	for (let i = 0; i < 4; i++) {
+	for (let i = 0; i < 6; i++) {
+		if (cur?.deviceSentMessage?.message) {
+			cur = cur.deviceSentMessage.message
+			continue
+		}
 		if (cur?.ephemeralMessage?.message) {
 			cur = cur.ephemeralMessage.message
 			continue
@@ -1122,6 +1159,14 @@ function unwrapMessage(msg: any): { inner: any; isViewOnce: boolean } {
 			cur = cur.documentWithCaptionMessage.message
 			continue
 		}
+		if (cur?.editedMessage?.message) {
+			cur = cur.editedMessage.message
+			continue
+		}
+		if (cur?.associatedChildMessage?.message) {
+			cur = cur.associatedChildMessage.message
+			continue
+		}
 		break
 	}
 	if (cur?.imageMessage?.viewOnce || cur?.videoMessage?.viewOnce || cur?.audioMessage?.viewOnce) {
@@ -1132,19 +1177,21 @@ function unwrapMessage(msg: any): { inner: any; isViewOnce: boolean } {
 
 function extractMediaSpec(
 	inner: any
-): { kind: StoredMedia['kind']; mimetype: string; originalName?: string; size?: number; ptt?: boolean } | null {
+): { kind: StoredMedia['kind']; mimetype: string; originalName?: string; size?: number; ptt?: boolean; mediaObj: any } | null {
 	if (inner.imageMessage) {
 		return {
 			kind: 'image',
 			mimetype: inner.imageMessage.mimetype || 'image/jpeg',
-			size: Number(inner.imageMessage.fileLength ?? 0) || undefined
+			size: Number(inner.imageMessage.fileLength ?? 0) || undefined,
+			mediaObj: inner.imageMessage
 		}
 	}
 	if (inner.videoMessage) {
 		return {
 			kind: 'video',
 			mimetype: inner.videoMessage.mimetype || 'video/mp4',
-			size: Number(inner.videoMessage.fileLength ?? 0) || undefined
+			size: Number(inner.videoMessage.fileLength ?? 0) || undefined,
+			mediaObj: inner.videoMessage
 		}
 	}
 	if (inner.audioMessage) {
@@ -1152,14 +1199,16 @@ function extractMediaSpec(
 			kind: 'audio',
 			mimetype: inner.audioMessage.mimetype || 'audio/ogg',
 			size: Number(inner.audioMessage.fileLength ?? 0) || undefined,
-			ptt: !!inner.audioMessage.ptt
+			ptt: !!inner.audioMessage.ptt,
+			mediaObj: inner.audioMessage
 		}
 	}
 	if (inner.stickerMessage) {
 		return {
 			kind: 'sticker',
 			mimetype: inner.stickerMessage.mimetype || 'image/webp',
-			size: Number(inner.stickerMessage.fileLength ?? 0) || undefined
+			size: Number(inner.stickerMessage.fileLength ?? 0) || undefined,
+			mediaObj: inner.stickerMessage
 		}
 	}
 	if (inner.documentMessage) {
@@ -1167,7 +1216,8 @@ function extractMediaSpec(
 			kind: 'document',
 			mimetype: inner.documentMessage.mimetype || 'application/octet-stream',
 			originalName: inner.documentMessage.fileName || undefined,
-			size: Number(inner.documentMessage.fileLength ?? 0) || undefined
+			size: Number(inner.documentMessage.fileLength ?? 0) || undefined,
+			mediaObj: inner.documentMessage
 		}
 	}
 	return null

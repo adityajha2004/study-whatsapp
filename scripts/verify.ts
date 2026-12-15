@@ -426,5 +426,39 @@ await test('Quote-reply & two-way media (sendText/sendMedia + /api/send-media + 
 	}
 })
 
+// 8. View-once images can arrive in nested wrappers without a downloadable media key.
+await test('Nested view-once image keeps its caption and embedded thumbnail', async () => {
+	const acc = new Account('view-once-test', defaultPolicy)
+	const chat = '916666666666@s.whatsapp.net'
+	const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
+	await (acc as any).queueMessage({
+		key: { id: 'view-once-image', remoteJid: chat, fromMe: false },
+		message: {
+			deviceSentMessage: {
+				message: {
+					viewOnceMessageV2: {
+						message: {
+							imageMessage: {
+								mimetype: 'image/jpeg',
+								caption: 'one time photo',
+								viewOnce: true,
+								jpegThumbnail: jpeg
+							}
+						}
+					}
+				}
+			}
+		},
+		messageTimestamp: 1700000300
+	}, true)
+	const saved = acc.messages.get(chat)?.find(m => m.id === 'view-once-image')
+	assert.ok(saved)
+	assert.equal(saved.isViewOnce, true)
+	assert.equal(saved.text, 'one time photo')
+	assert.equal(saved.media?.kind, 'image')
+	assert.equal(saved.media?.mimetype, 'image/jpeg')
+	assert.deepEqual(fs.readFileSync(path.join(acc.mediaDir, saved.media!.fileName)), jpeg)
+})
+
 fs.rmSync(tmpDir, { recursive: true, force: true })
 console.log(`\nAll ${passed} verification checks passed!`)
