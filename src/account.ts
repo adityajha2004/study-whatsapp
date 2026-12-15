@@ -197,7 +197,8 @@ export class Account extends EventEmitter {
 			for (const m of this.log.read<StoredMessage>(stream)) {
 				if (!m.chat || !m.id) continue
 				m.chat = this.canonicalJid(m.chat)
-				m.readLocally = m.fromMe || !m.key || reads.has(m.id)
+				// Keep the stored flag too: history imports are saved already read.
+				m.readLocally = !!m.readLocally || m.fromMe || !m.key || reads.has(m.id)
 				const bucket = stream === 'held' && !released.has(m.id) ? this.held : this.messages
 				this.insert(bucket, m)
 			}
@@ -390,24 +391,33 @@ export class Account extends EventEmitter {
 		this.cachedReadReceiptsPrivacy = undefined
 		this.state = 'connecting'
 
-		const { state, saveCreds } = await useMultiFileAuthState(path.join(this.dir, 'auth'))
-		const logger = pino(
-			{ level: process.env.LOG_LEVEL ?? 'info' },
-			pino.destination({ dest: path.join(this.dir, 'baileys.log'), mkdir: true, sync: false })
-		)
-		this.sockLogger = logger
+		let auth: Awaited<ReturnType<typeof useMultiFileAuthState>>
+		let sock: WASocket
+		try {
+			auth = await useMultiFileAuthState(path.join(this.dir, 'auth'))
+			const logger = pino(
+				{ level: process.env.LOG_LEVEL ?? 'info' },
+				pino.destination({ dest: path.join(this.dir, 'baileys.log'), mkdir: true, sync: false })
+			)
+			this.sockLogger = logger
 
-		const version = await getWaVersion()
-		const sock = makeWASocket({
-			auth: state,
-			logger,
-			...(version ? { version } : {}),
-			// Standard Chrome-on-Windows browser fingerprint to reduce device_removed risk.
-			browser: Browsers.windows('Chrome'),
-			// Do not announce "online" just because the client connected.
-			markOnlineOnConnect: false,
-			syncFullHistory: false
-		})
+			const version = await getWaVersion()
+			sock = makeWASocket({
+				auth: auth.state,
+				logger,
+				...(version ? { version } : {}),
+				// Standard Chrome-on-Windows browser fingerprint to reduce device_removed risk.
+				browser: Browsers.windows('Chrome'),
+				// Do not announce "online" just because the client connected.
+				markOnlineOnConnect: false,
+				syncFullHistory: false
+			})
+		} catch (e) {
+			// Don't stay 'connecting' forever: that state makes later connect()/addAccount calls no-ops.
+			this.state = 'closed'
+			throw e
+		}
+		const { state, saveCreds } = auth
 		this.sock = sock
 		this.installReceiptGate(sock)
 
@@ -842,6 +852,8 @@ export class Account extends EventEmitter {
 
 		const { inner, isViewOnce } = unwrapMessage(m.message)
 		const msgId = m.key.id!
+		// Replays after a reconnect would be dropped by insert() anyway: skip them before downloading media.
+		if ([this.messages, this.held].some(b => b.get(chat)?.some(x => x.id === msgId))) return
 
 		// Download incoming media (always download view-once immediately before CDN URLs expire).
 		const media = await this.downloadIncomingMedia(m, inner, msgId)
@@ -883,6 +895,8 @@ export class Account extends EventEmitter {
 			if (!this.messages.has(c)) this.messages.set(c, [])
 			this.messages.get(c)!.push(...msgs)
 			this.messages.get(c)!.sort((a, b) => a.ts - b.ts)
+			// Released messages now count for chat recency, like any inbox message.
+			if (msgs.length) this.touchChat(c, !!isJidGroup(c), Math.max(...msgs.map(m => m.ts)))
 			n += msgs.length
 			this.held.delete(c)
 			this.emit('chat-updated', c)

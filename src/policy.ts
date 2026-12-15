@@ -107,12 +107,13 @@ export function acquireDataLock(who: string) {
 		} catch {}
 	}
 	process.on('exit', release)
-	process.on('SIGINT', () => {
-		release()
-		process.exit(0)
-	})
-	process.on('SIGTERM', () => {
-		release()
-		process.exit(0)
-	})
+	// Exit on Ctrl+C only when the program has no shutdown handler of its own; otherwise let that
+	// handler save and close first (the 'exit' listener above still removes the lock).
+	for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+		process.on(sig, () => {
+			if (process.listenerCount(sig) > 1) return
+			release()
+			process.exit(0)
+		})
+	}
 }

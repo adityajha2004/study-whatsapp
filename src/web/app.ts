@@ -19,7 +19,9 @@ async function call<T>(method: string, ...args: unknown[]): Promise<T> {
 	const res = await fetch(`/api/${method}`, {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({ args })
+		body: JSON.stringify({ args }),
+		// Lets the last setFocus(false) still reach the server while the tab is closing.
+		keepalive: method === 'setFocus'
 	})
 	const json = (await res.json()) as { ok: boolean; data?: T; error?: string }
 	if (!res.ok || !json.ok) throw new Error(json.error || `Request failed (${res.status})`)
@@ -1086,6 +1088,8 @@ let pendingChatRefresh = false
 
 function connectEvents() {
 	const es = new EventSource('/api/events')
+	// The server drops focus when the last event stream closes; re-report it after every (re)connect.
+	es.addEventListener('open', () => reportFocus())
 	es.addEventListener('refresh', ev => {
 		const { acc, chat } = JSON.parse((ev as MessageEvent).data) as { acc: string; chat?: string }
 		if (acc === current && (!chat || chat === openChat)) pendingChatRefresh = true

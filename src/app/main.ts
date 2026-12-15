@@ -7,7 +7,11 @@ import { startServer, type RunningServer } from '../server/http.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 
-if (!app.requestSingleInstanceLock()) app.quit()
+if (!app.requestSingleInstanceLock()) {
+	// Another copy is running (it gets 'second-instance' and focuses itself): stop here, before any startup code runs.
+	app.quit()
+	process.exit(0)
+}
 
 let win: BrowserWindow | undefined
 let running: RunningServer | undefined

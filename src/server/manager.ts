@@ -95,9 +95,13 @@ export class AccountManager extends EventEmitter {
 			this.toast(id, s, /unlinked|expired|failed/.test(s) ? 'warn' : 'info')
 		})
 		acc.on('qr', async (qr: string) => {
-			const dataUrl = await QRCode.toDataURL(qr, { margin: 2, width: 264, color: { dark: '#111b21', light: '#ffffff' } })
-			this.lastQr.set(id, dataUrl)
-			this.push('qr', { acc: id, dataUrl })
+			try {
+				const dataUrl = await QRCode.toDataURL(qr, { margin: 2, width: 264, color: { dark: '#111b21', light: '#ffffff' } })
+				this.lastQr.set(id, dataUrl)
+				this.push('qr', { acc: id, dataUrl })
+			} catch (e) {
+				this.toast(id, `could not draw the QR code: ${e}`, 'warn')
+			}
 		})
 		acc.on('contacts-updated', () => this.refresh(id))
 		acc.on('groups-updated', () => this.refresh(id))
@@ -356,9 +360,11 @@ export class AccountManager extends EventEmitter {
 	}
 
 	async forget(id: string) {
-		const a = this.accounts.get(id)
-		if (a?.isLinked) throw new Error(`"${id}" is still linked. Unlink it first.`)
-		await a?.disconnect()
+		// The id becomes a folder path that is deleted below: only accept known, well-formed account names.
+		const a = /^[\w-]{1,32}$/.test(id) ? this.accounts.get(id) : undefined
+		if (!a) throw new Error(`No account "${id}"`)
+		if (a.isLinked) throw new Error(`"${id}" is still linked. Unlink it first.`)
+		await a.disconnect()
 		this.accounts.delete(id)
 		delete this.policy.accounts[id]
 		savePolicy(this.policy)

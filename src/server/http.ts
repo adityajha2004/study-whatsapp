@@ -38,6 +38,9 @@ const MIME: Record<string, string> = {
 	'.pdf': 'application/pdf'
 }
 
+/** Media types safe to render inline from /api/media. Never HTML, SVG or other scriptable types. */
+const INLINE_MEDIA = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.mp4', '.webm', '.ogg', '.mp3', '.m4a'])
+
 function parseCookies(header?: string): Record<string, string> {
 	const out: Record<string, string> = {}
 	if (!header) return out
@@ -131,7 +134,11 @@ export async function startServer(manager: AccountManager, opts: ServerOptions):
 			})
 			res.write(': connected\n\n')
 			sseClients.add(res)
-			req.on('close', () => sseClients.delete(res))
+			req.on('close', () => {
+				sseClients.delete(res)
+				// No UI left open: nobody is looking at a chat, so stop auto-reading new messages.
+				if (sseClients.size === 0) void manager.setFocus(false)
+			})
 			return
 		}
 
@@ -150,7 +157,14 @@ export async function startServer(manager: AccountManager, opts: ServerOptions):
 				}
 				const stat = fs.statSync(filePath)
 				const ext = path.extname(fileName).toLowerCase()
-				const contentType = MIME[ext] ?? 'application/octet-stream'
+				// Only plain image/audio/video play inline; anything else (e.g. a sender-named .html/.svg)
+				// is a download, so it can never run as a page on this origin.
+				const inline = INLINE_MEDIA.has(ext)
+				const contentType = (inline && MIME[ext]) || 'application/octet-stream'
+				const safety = {
+					'X-Content-Type-Options': 'nosniff',
+					...(inline ? {} : { 'Content-Disposition': 'attachment' })
+				}
 				const range = req.headers.range
 				if (range) {
 					const m = range.match(/bytes=(\d+)-(\d*)/)
@@ -166,7 +180,8 @@ export async function startServer(manager: AccountManager, opts: ServerOptions):
 						'Accept-Ranges': 'bytes',
 						'Content-Length': end - start + 1,
 						'Content-Type': contentType,
-						'Cache-Control': 'private, max-age=3600'
+						'Cache-Control': 'private, max-age=3600',
+						...safety
 					})
 					fs.createReadStream(filePath, { start, end }).pipe(res)
 				} else {
@@ -174,7 +189,8 @@ export async function startServer(manager: AccountManager, opts: ServerOptions):
 						'Content-Length': stat.size,
 						'Accept-Ranges': 'bytes',
 						'Content-Type': contentType,
-						'Cache-Control': 'private, max-age=3600'
+						'Cache-Control': 'private, max-age=3600',
+						...safety
 					})
 					fs.createReadStream(filePath).pipe(res)
 				}
