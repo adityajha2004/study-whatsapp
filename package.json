@@ -1,6 +1,6 @@
 {
   "name": "study-whatsapp",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Study-mode WhatsApp client for Browser & Desktop (Electron)",
   "scripts": {
     "start": "tsx src/cli.ts",
@@ -8,6 +8,7 @@
     "build": "node scripts/build.mjs",
     "web": "node scripts/build.mjs && node dist/web-entry.js",
     "app": "node scripts/build.mjs && electron .",
+    "dist:win": "node scripts/build.mjs && electron-builder --win nsis --x64",
     "typecheck": "tsc --noEmit",
     "verify": "node scripts/build.mjs && tsx scripts/verify.ts"
   },
@@ -23,10 +24,35 @@
     "@types/qrcode": "^1.5.6",
     "@types/qrcode-terminal": "^0.12.2",
     "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
     "esbuild": "^0.28.2",
     "tsx": "^4.23.16",
     "typescript": "^7.0.2"
   },
   "private": true,
-  "main": "dist/main.js"
+  "main": "dist/main.js",
+  "build": {
+    "appId": "com.adityajha.studywhatsapp",
+    "productName": "Study WhatsApp",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "!dist/**/*.map",
+      "package.json"
+    ],
+    "asar": true,
+    "win": {
+      "target": "nsis",
+      "artifactName": "Study-WhatsApp-Setup-${version}-${arch}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    }
+  }
 }

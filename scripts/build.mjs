@@ -10,7 +10,7 @@ const common = { bundle: true, sourcemap: true, logLevel: 'warning' }
 
 await Promise.all([
 	// Electron desktop shell (ESM; node_modules loaded at runtime so Baileys stays unbundled).
-	build({ ...common, entryPoints: ['src/app/main.ts'], outfile: 'dist/main.js', platform: 'node', format: 'esm', packages: 'external', target: 'node20' }),
+	build({ ...common, entryPoints: ['src/app/bootstrap.ts'], outfile: 'dist/main.js', platform: 'node', format: 'esm', packages: 'external', target: 'node20' }),
 	// Browser-mode server entrypoint.
 	build({ ...common, entryPoints: ['src/web-entry.ts'], outfile: 'dist/web-entry.js', platform: 'node', format: 'esm', packages: 'external', target: 'node20' }),
 	// Shared browser + Electron frontend bundle.
