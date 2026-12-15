@@ -1,0 +1,12 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "study-whatsapp-web",
+      "runtimeExecutable": "cmd",
+      "runtimeArgs": ["/c", "set NO_OPEN=1&& npm run web"],
+      "port": 3456,
+      "url": "http://127.0.0.1:3456"
+    }
+  ]
+}

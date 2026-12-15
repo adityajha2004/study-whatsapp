@@ -50,7 +50,11 @@ export interface StoredMessage {
 	readLocally: boolean
 	/** For messages you sent: highest receipt seen from the other side. */
 	status?: 'sent' | 'delivered' | 'read' | 'played'
+	/** Safe to reconstruct as plain text if the original retry payload is no longer in memory. */
+	retryTextOnly?: boolean
 	media?: StoredMedia
+	/** The cached file was deleted to stay under the media disk quota. */
+	mediaRemoved?: boolean
 	isViewOnce?: boolean
 	isDeleted?: boolean
 	deletedAt?: number
@@ -98,7 +102,14 @@ export interface CallAttempt {
 
 /** Receipt types that tell the sender you read/played something. */
 const READ_TYPES = new Set(['read', 'read-self', 'played'])
-const MAX_MEDIA_BYTES = 25 * 1024 * 1024 // 25 MB safety cap for local caching
+const MAX_MEDIA_BYTES = 25 * 1024 * 1024 // 25 MB safety cap per file
+function quotaBytes(raw: string | undefined, fallbackMb: number, minimumMb: number): number {
+	const parsed = raw === undefined ? fallbackMb : Number(raw)
+	const mb = Number.isFinite(parsed) && parsed > 0 ? parsed : fallbackMb
+	return Math.max(minimumMb, Math.min(mb, Number.MAX_SAFE_INTEGER / (1024 * 1024))) * 1024 * 1024
+}
+const DEFAULT_MEDIA_QUOTA_BYTES = quotaBytes(process.env.STUDY_WA_MEDIA_MAX_MB, 500, 10)
+const DEFAULT_LOG_MAX_BYTES = quotaBytes(process.env.STUDY_WA_LOG_MAX_MB, 10, 1)
 
 let cachedWaVersion: [number, number, number] | undefined
 async function getWaVersion(): Promise<[number, number, number] | undefined> {
@@ -150,6 +161,10 @@ export class Account extends EventEmitter {
 	private lastGroupSyncAt = 0
 	private sockLogger?: pino.Logger
 	private readonly pendingSentMedia = new Map<string, StoredMedia>()
+	private readonly retryMessages = new Map<string, { chat: string; message: NonNullable<WAMessage['message']> }>()
+	private mediaPruneTimer?: NodeJS.Timeout
+	private logDest?: ReturnType<typeof pino.destination>
+	private logRotateTimer?: NodeJS.Timeout
 	private readonly incomingByChat = new Map<string, Promise<void>>()
 
 	constructor(
@@ -247,6 +262,10 @@ export class Account extends EventEmitter {
 			if (r.emoji) msg.reactions[r.sender] = r.emoji
 			else delete msg.reactions[r.sender]
 		}
+
+		// Replay media evicted by the disk quota, so those messages don't point at missing files.
+		const evicted = new Set(this.log.read<{ fileNames?: string[] }>('media-evicted').flatMap(r => r.fileNames ?? []))
+		if (evicted.size) this.markMediaRemoved(evicted)
 	}
 
 	/** Merge contacts from history sync, settings sync or live updates. */
@@ -406,11 +425,24 @@ export class Account extends EventEmitter {
 		let sock: WASocket
 		try {
 			auth = await useMultiFileAuthState(path.join(this.dir, 'auth'))
-			const logger = pino(
-				{ level: process.env.LOG_LEVEL ?? 'info' },
-				pino.destination({ dest: path.join(this.dir, 'baileys.log'), mkdir: true, sync: false })
-			)
-			this.sockLogger = logger
+			// One log file handle per account, reused across reconnects: opening a new one on every
+			// connect leaked the old handle, which kept writing into the rotated baileys.log.1. (It isn't
+			// closed either: an old socket may still log after end(), and pino throws on a closed stream.)
+			if (!this.logDest) {
+				this.rotateLogIfLarge()
+				this.logDest = pino.destination({ dest: path.join(this.dir, 'baileys.log'), mkdir: true, sync: false })
+				this.sockLogger = pino({ level: process.env.LOG_LEVEL ?? 'info' }, this.logDest)
+			} else if (this.rotateLogIfLarge()) {
+				this.logDest.reopen()
+			}
+			const logger = this.sockLogger!
+			// Rotation also has to happen while a connection stays up for weeks, not only on connect.
+			if (!this.logRotateTimer) {
+				this.logRotateTimer = setInterval(() => {
+					if (this.rotateLogIfLarge()) this.logDest?.reopen()
+				}, 10 * 60_000)
+				this.logRotateTimer.unref()
+			}
 
 			const version = await getWaVersion()
 			sock = makeWASocket({
@@ -421,7 +453,9 @@ export class Account extends EventEmitter {
 				browser: Browsers.windows('Chrome'),
 				// Do not announce "online" just because the client connected.
 				markOnlineOnConnect: false,
-				syncFullHistory: false
+				syncFullHistory: false,
+				// Helps Baileys handle Signal decryption retries (Bad MAC) cleanly.
+				getMessage: async key => this.lookupMessageForRetry(key)
 			})
 		} catch (e) {
 			// Don't stay 'connecting' forever: that state makes later connect()/addAccount calls no-ops.
@@ -632,12 +666,132 @@ export class Account extends EventEmitter {
 		this.stopped = true
 		clearTimeout(this.reconnectTimer)
 		this.reconnectTimer = undefined
+		clearTimeout(this.mediaPruneTimer)
+		this.mediaPruneTimer = undefined
 		this.saveNow()
 		try {
 			this.sock?.end(undefined)
 		} catch {}
 		this.sock = undefined
 		this.state = 'closed'
+		clearInterval(this.logRotateTimer)
+		this.logRotateTimer = undefined
+	}
+
+	/** Rotate baileys.log -> baileys.log.1 when it grows past the cap so logs stay bounded. */
+	rotateLogIfLarge(maxBytes = DEFAULT_LOG_MAX_BYTES): boolean {
+		if (!Number.isFinite(maxBytes) || maxBytes < 0) return false
+		const logFile = path.join(this.dir, 'baileys.log')
+		try {
+			const stat = fs.statSync(logFile)
+			if (stat.size <= maxBytes) return false
+			fs.renameSync(logFile, `${logFile}.1`)
+			return true
+		} catch {
+			return false
+		}
+	}
+
+	/** Keep exact outgoing content available for Baileys Signal decryption retries. */
+	private rememberRetryMessage(m: WAMessage) {
+		if (!m.key.fromMe || !m.key.id || !m.key.remoteJid || !m.message) return
+		this.retryMessages.delete(m.key.id)
+		this.retryMessages.set(m.key.id, { chat: this.canonicalJid(m.key.remoteJid), message: m.message })
+		if (this.retryMessages.size > 1000) this.retryMessages.delete(this.retryMessages.keys().next().value!)
+	}
+
+	/** Return original content, or a persisted fallback only for plain outgoing text. */
+	lookupMessageForRetry(key: WAMessageKey) {
+		if (!key.id) return undefined
+		const cached = this.retryMessages.get(key.id)
+		if (cached && (!key.remoteJid || cached.chat === this.canonicalJid(key.remoteJid))) return cached.message
+		// The fallback search spans every chat, so only answer for the chat the retry came from.
+		if (!key.remoteJid) return undefined
+		const m = this.findMessageById(key.id, key.remoteJid)
+		return m?.fromMe && m.retryTextOnly && m.chat === this.canonicalJid(key.remoteJid) ? { conversation: m.text } : undefined
+	}
+
+	/** Evict oldest cached media files when media/ exceeds the per-account disk quota. */
+	async pruneMediaCache(maxBytes = DEFAULT_MEDIA_QUOTA_BYTES): Promise<number> {
+		if (!Number.isFinite(maxBytes) || maxBytes < 0) return 0
+		try {
+			const names = await fs.promises.readdir(this.mediaDir)
+			const entries = await Promise.all(
+				names.map(async name => {
+					const full = path.join(this.mediaDir, name)
+					const st = await fs.promises.stat(full).catch(() => null)
+					return st?.isFile() ? { full, size: st.size, mtimeMs: st.mtimeMs } : null
+				})
+			)
+			const files = entries.filter((e): e is NonNullable<typeof e> => e !== null)
+			let total = files.reduce((sum, f) => sum + f.size, 0)
+			if (total <= maxBytes) return 0
+
+			// Which messages use each file. Deleted and one-time media are the copies this app promises
+			// to keep, so they are never evicted.
+			const users = new Map<string, StoredMessage[]>()
+			for (const bucket of [this.messages, this.held]) {
+				for (const list of bucket.values()) {
+					for (const m of list) {
+						if (!m.media) continue
+						const arr = users.get(m.media.fileName) ?? []
+						arr.push(m)
+						users.set(m.media.fileName, arr)
+					}
+				}
+			}
+			const evictable = files.filter(f => !(users.get(path.basename(f.full)) ?? []).some(m => m.isDeleted || m.isViewOnce))
+			evictable.sort((a, b) => a.mtimeMs - b.mtimeMs)
+
+			let removed = 0
+			const evictedNames: string[] = []
+			for (const f of evictable) {
+				if (total <= maxBytes) break
+				const ok = await fs.promises.rm(f.full, { force: true }).then(
+					() => true,
+					() => false
+				)
+				// A file that couldn't be deleted (e.g. still being streamed) frees nothing.
+				if (!ok) continue
+				total -= f.size
+				removed++
+				evictedNames.push(path.basename(f.full))
+			}
+			if (evictedNames.length) {
+				// Point the affected messages away from the missing files, and remember it across restarts.
+				this.log.append('media-evicted', { fileNames: evictedNames })
+				const chats = this.markMediaRemoved(new Set(evictedNames))
+				for (const c of chats) this.emit('chat-updated', c)
+			}
+			return removed
+		} catch {
+			return 0
+		}
+	}
+
+	/** Drop media references to evicted files; returns the chats that changed. */
+	private markMediaRemoved(fileNames: Set<string>): Set<string> {
+		const chats = new Set<string>()
+		for (const bucket of [this.messages, this.held]) {
+			for (const list of bucket.values()) {
+				for (const m of list) {
+					if (!m.media || !fileNames.has(m.media.fileName)) continue
+					delete m.media
+					m.mediaRemoved = true
+					chats.add(m.chat)
+				}
+			}
+		}
+		return chats
+	}
+
+	private scheduleMediaPrune() {
+		clearTimeout(this.mediaPruneTimer)
+		this.mediaPruneTimer = setTimeout(() => {
+			this.mediaPruneTimer = undefined
+			void this.pruneMediaCache()
+		}, 10_000)
+		this.mediaPruneTimer.unref()
 	}
 
 	// ---------- identity helpers ----------
@@ -838,11 +992,12 @@ export class Account extends EventEmitter {
 		}
 
 		if (!buf?.length || buf.length > MAX_MEDIA_BYTES) return undefined
-		fs.mkdirSync(this.mediaDir, { recursive: true })
+		await fs.promises.mkdir(this.mediaDir, { recursive: true })
 		const safeId = msgId.replace(/[^a-zA-Z0-9_-]/g, '_')
 		const ext = extFromMime(mimetype, spec.originalName, kind)
 		const fileName = `${safeId}.${ext}`
-		fs.writeFileSync(path.join(this.mediaDir, fileName), buf)
+		await fs.promises.writeFile(path.join(this.mediaDir, fileName), buf)
+		this.scheduleMediaPrune()
 		return {
 			kind,
 			fileName,
@@ -910,6 +1065,9 @@ export class Account extends EventEmitter {
 		const msgId = m.key.id!
 		// Replays after a reconnect would be dropped by insert() anyway: skip them before downloading media.
 		if ([this.messages, this.held].some(b => b.get(chat)?.some(x => x.id === msgId))) return
+		// Cache new live outgoing content for decryption retries. Protocol stanzas and reactions returned
+		// above; replays were just skipped; history imports would only push out recent sends.
+		if (!fromHistory) this.rememberRetryMessage(m)
 
 		// Reuse pre-cached outgoing media if we just sent it; otherwise download incoming media.
 		const preCached = this.pendingSentMedia.get(msgId)
@@ -928,6 +1086,7 @@ export class Account extends EventEmitter {
 			key: m.key,
 			readLocally: !!m.key.fromMe || fromHistory,
 			status: m.key.fromMe ? 'sent' : undefined,
+			...(m.key.fromMe && typeof m.message.conversation === 'string' ? { retryTextOnly: true } : {}),
 			...(media ? { media } : {}),
 			...(isViewOnce ? { isViewOnce: true } : {}),
 			...(quoted ? { quoted } : {})
@@ -987,7 +1146,8 @@ export class Account extends EventEmitter {
 		if (!text.trim()) return
 		const canon = this.canonicalJid(chat)
 		const opts = this.buildQuotedOption(canon, replyToId)
-		await this.sock.sendMessage(canon, { text }, opts)
+		const sent = await this.sock.sendMessage(canon, { text }, opts)
+		if (sent) this.rememberRetryMessage(sent)
 	}
 
 	async sendMedia(
@@ -1026,12 +1186,13 @@ export class Account extends EventEmitter {
 		// echo upsert for our own message while sendMessage is still running, and onMessage must find it
 		// here instead of downloading the file we just uploaded.
 		const msgId = generateMessageIDV2(this.sock.user?.id)
-		fs.mkdirSync(this.mediaDir, { recursive: true })
+		await fs.promises.mkdir(this.mediaDir, { recursive: true })
 		const safeId = msgId.replace(/[^a-zA-Z0-9_-]/g, '_')
 		const ext = extFromMime(mime, safeOriginal, kind)
 		const storedName = `${safeId}.${ext}`
 		const storedPath = path.join(this.mediaDir, storedName)
-		fs.writeFileSync(storedPath, buffer)
+		await fs.promises.writeFile(storedPath, buffer)
+		this.scheduleMediaPrune()
 		const storedMedia: StoredMedia = {
 			kind,
 			fileName: storedName,
@@ -1044,10 +1205,11 @@ export class Account extends EventEmitter {
 		setTimeout(() => this.pendingSentMedia.delete(msgId), 60_000).unref()
 
 		try {
-			await this.sock.sendMessage(canon, payload, { ...sendOpts, messageId: msgId })
+			const sent = await this.sock.sendMessage(canon, payload, { ...sendOpts, messageId: msgId })
+			if (sent) this.rememberRetryMessage(sent)
 		} catch (e) {
 			this.pendingSentMedia.delete(msgId)
-			fs.rmSync(storedPath, { force: true })
+			await fs.promises.rm(storedPath, { force: true }).catch(() => {})
 			throw e
 		}
 		// If the echo was stored without media anyway, attach it now.
@@ -1059,7 +1221,8 @@ export class Account extends EventEmitter {
 		// WhatsApp audio messages do not carry captions. Send the text separately so it is not lost.
 		if (kind === 'audio' && caption) {
 			try {
-				await this.sock.sendMessage(canon, { text: caption }, sendOpts)
+				const sent = await this.sock.sendMessage(canon, { text: caption }, sendOpts)
+				if (sent) this.rememberRetryMessage(sent)
 			} catch {
 				// Tell the UI the audio succeeded, so retrying only resends the text.
 				return { captionSent: false }

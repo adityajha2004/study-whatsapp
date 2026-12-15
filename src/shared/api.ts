@@ -77,6 +77,8 @@ export interface MessageView {
 	media?: MediaView
 	isViewOnce?: boolean
 	isDeleted?: boolean
+	/** The media file was deleted to stay under the disk quota. */
+	mediaRemoved?: boolean
 	deletedAt?: number
 	reactions?: { emoji: string; count: number }[]
 	quoted?: QuotedView

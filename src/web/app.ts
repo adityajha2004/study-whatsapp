@@ -110,6 +110,7 @@ let accounts: AccountView[] = []
 let current: string | null = localStorage.getItem('account')
 let openChat: string | null = null
 let chatRenderVersion = 0
+let lastRenderedChatKey: string | null = null
 let chats: ChatView[] = []
 let contacts: ContactView[] = []
 let groups: GroupView[] = []
@@ -329,12 +330,16 @@ const stateText: Record<AccountView['state'], string> = {
 
 // ---------- rendering: sidebar (search input is persistent, never loses focus) ----------
 
-async function loadSidebarData() {
+async function loadSidebarData(chatsOnly = false) {
 	const a = cur()
 	if (!a) {
 		chats = []
 		contacts = []
 		groups = []
+		return
+	}
+	if (chatsOnly) {
+		chats = await api.chats(a.id)
 		return
 	}
 	const [c, ct, g, p] = await Promise.all([api.chats(a.id), api.contacts(a.id), api.groups(a.id), api.policy(a.id)])
@@ -532,6 +537,15 @@ function setTab(next: typeof tab) {
 	tab = next
 	renderSidebarHeader()
 	renderSidebarList()
+	// Per-chat refreshes on All/Unread only reload chats, so bring Contacts/Groups up to date on entry.
+	if (next === 'contacts' || next === 'groups') {
+		void loadSidebarData()
+			.then(() => {
+				renderSidebarHeader()
+				renderSidebarList()
+			})
+			.catch(() => {})
+	}
 }
 
 async function doSyncContacts(acc: string) {
@@ -586,6 +600,7 @@ async function renderChat(forceScrollBottom = false) {
 	const chat = openChat
 
 	if (!a || !chat) {
+		lastRenderedChatKey = null
 		activeEl.hidden = true
 		emptyEl.hidden = false
 		emptyEl.replaceChildren(
@@ -665,10 +680,10 @@ async function renderChat(forceScrollBottom = false) {
 		notice.hidden = true
 	}
 
-	// Preserve scroll position unless user is near the bottom or just switched chats.
+	// Preserve scroll position and active <video>/<audio> playback via incremental DOM patching.
 	const listEl = $('chat-messages')
 	const nearBottom = forceScrollBottom || listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 90
-	listEl.replaceChildren(...renderMessages(msgs, isGroup))
+	patchMessages(listEl, `${a.id}|${chat}`, msgs, isGroup)
 	if (nearBottom) listEl.scrollTop = listEl.scrollHeight
 
 	// Update compose metadata without touching textarea value or focus!
@@ -721,6 +736,191 @@ function renderMedia(m: MessageView): Node | null {
 	)
 }
 
+function messageSig(m: MessageView): string {
+	return JSON.stringify([
+		m.fromMe,
+		m.senderName,
+		m.text,
+		m.ts,
+		m.status ?? '',
+		!!m.isDeleted,
+		!!m.isViewOnce,
+		m.media ?? null,
+		m.quoted ?? null,
+		m.reactions ?? null
+	])
+}
+
+function buildMessageNode(m: MessageView, isGroup: boolean): HTMLElement {
+	const ticks = m.fromMe ? (m.status === 'read' || m.status === 'played' ? '✓✓' : m.status === 'delivered' ? '✓✓' : '✓') : ''
+	const isStickerOnly = m.media?.kind === 'sticker' && !m.isDeleted && !m.isViewOnce
+	const hideRedundantPlaceholder =
+		m.media && ['📷 Photo', '🎥 Video', '🎤 Voice message', '🎵 Audio', '✨ Sticker'].includes(m.text)
+
+	const flags: Node[] = []
+	if (m.isViewOnce) flags.push(h('span', { class: 'flag-badge view-once' }, '[This message was one-time]'))
+	if (m.isDeleted) flags.push(h('span', { class: 'flag-badge deleted' }, '[This message was deleted]'))
+	if (m.mediaRemoved) flags.push(h('span', { class: 'flag-badge' }, '[Media removed to save space]'))
+
+	const bubbleClasses = [
+		'msg',
+		m.fromMe ? 'me' : '',
+		isStickerOnly ? 'sticker-only' : '',
+		m.isDeleted ? 'deleted' : '',
+		m.isViewOnce ? 'view-once' : ''
+	]
+		.filter(Boolean)
+		.join(' ')
+
+	return h(
+		'div',
+		{ class: `msg-wrap${m.fromMe ? ' me' : ''}`, 'data-msg-id': m.id, 'data-sig': messageSig(m) },
+		h(
+			'div',
+			{ class: bubbleClasses },
+			h('button', { type: 'button', class: 'msg-reply-btn', title: 'Reply to this message', onclick: () => setReply(m) }, '↩'),
+			isGroup && !m.fromMe ? h('div', { class: 'sender' }, m.senderName) : null,
+			m.quoted
+				? h(
+						'div',
+						{ class: 'quoted-box', onclick: () => scrollToMessage(m.quoted!.id) },
+						h('div', { class: 'quoted-sender' }, m.quoted.senderName),
+						h('div', { class: 'quoted-text' }, m.quoted.text)
+					)
+				: null,
+			flags.length ? h('div', { class: 'msg-flags' }, flags) : null,
+			renderMedia(m),
+			!hideRedundantPlaceholder && !isStickerOnly ? h('div', { class: 'msg-text' }, ...linkifyText(m.text)) : null,
+			h(
+				'div',
+				{ class: 'meta' },
+				new Date(m.ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+				ticks ? h('span', { class: `ticks${m.status === 'read' || m.status === 'played' ? ' read' : ''}` }, ticks) : null
+			)
+		),
+		m.reactions?.length
+			? h(
+					'div',
+					{ class: 'reactions' },
+					...m.reactions.map(r => h('span', { class: 'reaction-pill' }, r.count > 1 ? `${r.emoji} ${r.count}` : r.emoji))
+				)
+			: null
+	)
+}
+
+/** Update the message list without tearing down unchanged nodes or interrupting playing media. */
+function patchMessages(listEl: HTMLElement, chatKey: string, msgs: MessageView[], isGroup: boolean) {
+	if (!msgs.length) {
+		lastRenderedChatKey = chatKey
+		listEl.replaceChildren(h('div', { class: 'empty' }, 'No messages loaded in this chat yet. New incoming and outgoing messages will appear here.'))
+		return
+	}
+
+	if (lastRenderedChatKey !== chatKey || listEl.querySelector('.empty')) {
+		lastRenderedChatKey = chatKey
+		listEl.replaceChildren(...renderMessages(msgs, isGroup))
+		return
+	}
+
+	const existingById = new Map<string, HTMLElement>()
+	for (const node of listEl.querySelectorAll<HTMLElement>('.msg-wrap[data-msg-id]')) {
+		existingById.set(node.dataset.msgId!, node)
+	}
+	const existingDays = new Map<string, HTMLElement>()
+	for (const d of listEl.querySelectorAll<HTMLElement>('.day[data-day]')) {
+		existingDays.set(d.dataset.day!, d)
+	}
+
+	// Remove everything that is going away *before* walking, including headers of days with no
+	// remaining messages. Then kept nodes are already in order and never get moved: moving a node
+	// out of the document pauses any <video>/<audio> playing inside it.
+	const wantedIds = new Set(msgs.map(m => m.id))
+	for (const [id, node] of existingById) {
+		if (!wantedIds.has(id)) node.remove()
+	}
+	const wantedDays = new Set(msgs.map(m => new Date(m.ts * 1000).toDateString()))
+	for (const [day, node] of existingDays) {
+		if (!wantedDays.has(day)) {
+			node.remove()
+			existingDays.delete(day)
+		}
+	}
+
+	let lastDay = ''
+	let cursor: ChildNode | null = listEl.firstChild
+	const place = (node: HTMLElement) => {
+		if (cursor === node) {
+			cursor = node.nextSibling
+			return
+		}
+		listEl.insertBefore(node, cursor)
+	}
+
+	for (const m of msgs) {
+		const day = new Date(m.ts * 1000).toDateString()
+		if (day !== lastDay) {
+			let dayEl = existingDays.get(day)
+			if (!dayEl) {
+				dayEl = h('div', { class: 'day', 'data-day': day }, new Date(m.ts * 1000).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' }))
+			}
+			place(dayEl)
+			lastDay = day
+		}
+
+		const sig = messageSig(m)
+		const prev = existingById.get(m.id)
+		if (prev && prev.dataset.sig === sig) {
+			place(prev)
+			continue
+		}
+
+		// If a video/audio player inside this bubble is currently playing, patch ticks/reactions in place.
+		const activeMedia = prev?.querySelector<HTMLMediaElement>('video, audio')
+		if (prev && activeMedia && !activeMedia.paused && !activeMedia.ended) {
+			// Keep the old signature so content changes are rendered when playback stops.
+			if (!activeMedia.dataset.refreshOnPause) {
+				activeMedia.dataset.refreshOnPause = 'true'
+				const refresh = () => {
+					activeMedia.removeEventListener('pause', refresh)
+					activeMedia.removeEventListener('ended', refresh)
+					delete activeMedia.dataset.refreshOnPause
+					void renderChat()
+				}
+				activeMedia.addEventListener('pause', refresh)
+				activeMedia.addEventListener('ended', refresh)
+			}
+			const meta = prev.querySelector('.meta')
+			if (meta) {
+				const ticks = m.fromMe ? (m.status === 'read' || m.status === 'played' ? '✓✓' : m.status === 'delivered' ? '✓✓' : '✓') : ''
+				const tickEl = ticks ? h('span', { class: `ticks${m.status === 'read' || m.status === 'played' ? ' read' : ''}` }, ticks) : null
+				meta.replaceChildren(...[new Date(m.ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), tickEl].filter(Boolean) as (Node | string)[])
+			}
+			const oldReactions = prev.querySelector('.reactions')
+			if (oldReactions) oldReactions.remove()
+			if (m.reactions?.length) {
+				prev.append(h('div', { class: 'reactions' }, ...m.reactions.map(r => h('span', { class: 'reaction-pill' }, r.count > 1 ? `${r.emoji} ${r.count}` : r.emoji))))
+			}
+			place(prev)
+			continue
+		}
+
+		const fresh = buildMessageNode(m, isGroup)
+		if (prev && prev === cursor) {
+			cursor = prev.nextSibling
+			prev.replaceWith(fresh)
+		} else {
+			if (prev) prev.remove()
+			place(fresh)
+		}
+	}
+	// Drop any leftover orphan day headers after the last message.
+	while (cursor) {
+		const next = cursor.nextSibling
+		cursor.remove()
+		cursor = next
+	}
+}
+
 function renderMessages(msgs: MessageView[], isGroup: boolean): Node[] {
 	if (!msgs.length) {
 		return [h('div', { class: 'empty' }, 'No messages loaded in this chat yet. New incoming and outgoing messages will appear here.')]
@@ -730,7 +930,7 @@ function renderMessages(msgs: MessageView[], isGroup: boolean): Node[] {
 	for (const m of msgs) {
 		const day = new Date(m.ts * 1000).toDateString()
 		if (day !== lastDay) {
-			out.push(h('div', { class: 'day' }, new Date(m.ts * 1000).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })))
+			out.push(h('div', { class: 'day', 'data-day': day }, new Date(m.ts * 1000).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })))
 			lastDay = day
 		}
 		const ticks = m.fromMe ? (m.status === 'read' || m.status === 'played' ? '✓✓' : m.status === 'delivered' ? '✓✓' : '✓') : ''
@@ -741,6 +941,7 @@ function renderMessages(msgs: MessageView[], isGroup: boolean): Node[] {
 		const flags: Node[] = []
 		if (m.isViewOnce) flags.push(h('span', { class: 'flag-badge view-once' }, '[This message was one-time]'))
 		if (m.isDeleted) flags.push(h('span', { class: 'flag-badge deleted' }, '[This message was deleted]'))
+		if (m.mediaRemoved) flags.push(h('span', { class: 'flag-badge' }, '[Media removed to save space]'))
 
 		const bubbleClasses = [
 			'msg',
@@ -755,7 +956,7 @@ function renderMessages(msgs: MessageView[], isGroup: boolean): Node[] {
 		out.push(
 			h(
 				'div',
-				{ class: `msg-wrap${m.fromMe ? ' me' : ''}`, 'data-msg-id': m.id },
+				{ class: `msg-wrap${m.fromMe ? ' me' : ''}`, 'data-msg-id': m.id, 'data-sig': messageSig(m) },
 				h(
 					'div',
 					{ class: bubbleClasses },
@@ -1312,6 +1513,7 @@ function initStaticControls() {
 
 let refreshTimer: number | undefined
 let pendingChatRefresh = false
+let pendingFullSidebarRefresh = false
 
 function connectEvents() {
 	const es = new EventSource('/api/events')
@@ -1319,15 +1521,21 @@ function connectEvents() {
 	es.addEventListener('open', () => reportFocus())
 	es.addEventListener('refresh', ev => {
 		const { acc, chat } = JSON.parse((ev as MessageEvent).data) as { acc: string; chat?: string }
+		if (!chat) pendingFullSidebarRefresh = true
 		if (acc === current && (!chat || chat === openChat)) pendingChatRefresh = true
 		clearTimeout(refreshTimer)
 		refreshTimer = window.setTimeout(async () => {
+			const full = pendingFullSidebarRefresh
+			const refreshOpen = pendingChatRefresh
+			pendingFullSidebarRefresh = false
+			pendingChatRefresh = false
 			await loadAccounts()
-			await loadSidebarData()
+			// The chats-only shortcut is enough for the All/Unread tabs; the Groups and Contacts tabs
+			// show unread counts and ordering from their own lists, so reload those too.
+			await loadSidebarData(!full && (tab === 'all' || tab === 'unread'))
 			renderSidebarHeader()
 			renderSidebarList()
-			if (pendingChatRefresh) await renderChat(false)
-			pendingChatRefresh = false
+			if (refreshOpen) await renderChat(false)
 			if (panel && panel !== 'settings') await renderPanel()
 		}, 150)
 	})

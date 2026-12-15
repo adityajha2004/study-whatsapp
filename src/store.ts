@@ -12,6 +12,7 @@ export type LogStream =
 	| 'released'
 	| 'deletes'
 	| 'reactions'
+	| 'media-evicted'
 
 /** Atomically write JSON via a temporary file + rename so crashes never corrupt state. */
 export function writeJsonAtomic(filePath: string, data: unknown) {

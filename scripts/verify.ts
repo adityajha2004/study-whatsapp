@@ -6,6 +6,8 @@ import path from 'node:path'
 // Isolate test data in a temp directory before importing policy/account modules.
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'study-wa-verify-'))
 process.env.STUDY_WA_DATA = tmpDir
+process.env.STUDY_WA_MEDIA_MAX_MB = 'invalid quota'
+process.env.STUDY_WA_LOG_MAX_MB = 'invalid quota'
 
 const { defaultPolicy } = await import('../src/policy.js')
 const { Account } = await import('../src/account.js')
@@ -458,6 +460,96 @@ await test('Nested view-once image keeps its caption and embedded thumbnail', as
 	assert.equal(saved.media?.kind, 'image')
 	assert.equal(saved.media?.mimetype, 'image/jpeg')
 	assert.deepEqual(fs.readFileSync(path.join(acc.mediaDir, saved.media!.fileName)), jpeg)
+})
+
+// 9. Storage hardening: media LRU cache quota, baileys.log rotation, and getMessage retry lookup
+await test('Storage hardening: media LRU quota, baileys.log rotation, and getMessage retry lookup', async () => {
+	const pol = defaultPolicy()
+	const acc = new Account('hardening-test', () => pol)
+	const chat = '917777777777@s.whatsapp.net'
+
+	// getMessage retry lookup keeps the original content when available.
+	await (acc as any).onMessage(
+		{
+			key: { id: 'retry-1', remoteJid: chat, fromMe: true },
+			message: { conversation: 'stored for retry' },
+			messageTimestamp: 1700000400
+		},
+		true
+	)
+	assert.deepEqual(acc.lookupMessageForRetry({ id: 'retry-1', remoteJid: chat }), { conversation: 'stored for retry' })
+	assert.equal(acc.lookupMessageForRetry({ id: 'missing-id', remoteJid: chat }), undefined)
+	;(acc as any).retryMessages.clear()
+	assert.deepEqual(acc.lookupMessageForRetry({ id: 'retry-1', remoteJid: chat }), { conversation: 'stored for retry' })
+	// A retry naming that id from another chat (or with no chat) must not get its text.
+	assert.equal(acc.lookupMessageForRetry({ id: 'retry-1', remoteJid: '918888888888@s.whatsapp.net' }), undefined)
+	assert.equal(acc.lookupMessageForRetry({ id: 'retry-1' }), undefined)
+
+	const originalMedia = { imageMessage: { mimetype: 'image/jpeg', caption: 'a photo' } }
+	await (acc as any).onMessage(
+		{
+			key: { id: 'retry-media', remoteJid: chat, fromMe: true },
+			message: originalMedia,
+			messageTimestamp: 1700000401
+		},
+		true
+	)
+	assert.deepEqual(acc.lookupMessageForRetry({ id: 'retry-media', remoteJid: chat }), originalMedia)
+	;(acc as any).retryMessages.clear()
+	assert.equal(acc.lookupMessageForRetry({ id: 'retry-media', remoteJid: chat }), undefined)
+
+	// Media LRU cache pruning: create 3 files of 100 bytes each with staggered mtimes, cap at 220 bytes
+	fs.mkdirSync(acc.mediaDir, { recursive: true })
+	const fOld = path.join(acc.mediaDir, 'old.jpg')
+	const fMid = path.join(acc.mediaDir, 'mid.jpg')
+	const fNew = path.join(acc.mediaDir, 'new.jpg')
+	fs.writeFileSync(fOld, Buffer.alloc(100, 1))
+	fs.writeFileSync(fMid, Buffer.alloc(100, 2))
+	fs.writeFileSync(fNew, Buffer.alloc(100, 3))
+	fs.utimesSync(fOld, 1000, 1000)
+	fs.utimesSync(fMid, 2000, 2000)
+	fs.utimesSync(fNew, 3000, 3000)
+	const evicted = await acc.pruneMediaCache(220)
+	assert.equal(evicted, 1)
+	assert.equal(fs.existsSync(fOld), false)
+	assert.equal(fs.existsSync(fMid), true)
+	assert.equal(fs.existsSync(fNew), true)
+
+	// Deleted and one-time media are never evicted; evicted media is marked on its message.
+	const fKept = path.join(acc.mediaDir, 'kept.jpg')
+	const fGone = path.join(acc.mediaDir, 'gone.jpg')
+	fs.writeFileSync(fKept, Buffer.alloc(100, 4))
+	fs.writeFileSync(fGone, Buffer.alloc(100, 5))
+	fs.utimesSync(fKept, 500, 500)
+	fs.utimesSync(fGone, 600, 600)
+	const media = (fileName: string) => ({ kind: 'image' as const, fileName, mimetype: 'image/jpeg' })
+	const base = { chat, sender: chat, fromMe: false, text: '📷 Photo', ts: 1700000500, key: { remoteJid: chat }, readLocally: true }
+	acc.messages.set(chat, [
+		...(acc.messages.get(chat) ?? []),
+		{ ...base, id: 'kept-msg', isViewOnce: true, media: media('kept.jpg') },
+		{ ...base, id: 'gone-msg', media: media('gone.jpg') }
+	])
+	assert.equal(await acc.pruneMediaCache(220), 2) // gone.jpg, then mid.jpg; kept.jpg is protected
+	assert.equal(fs.existsSync(fKept), true)
+	assert.equal(fs.existsSync(fGone), false)
+	const gone = acc.messages.get(chat)!.find(m => m.id === 'gone-msg')!
+	assert.equal(gone.media, undefined)
+	assert.equal(gone.mediaRemoved, true)
+	assert.equal(fs.existsSync(fMid), false)
+	assert.equal(fs.existsSync(fNew), true)
+
+	assert.equal(await acc.pruneMediaCache(Number.NaN), 0)
+	assert.equal(await acc.pruneMediaCache(), 0)
+	assert.equal(fs.existsSync(fKept), true)
+	assert.equal(fs.existsSync(fNew), true)
+
+	// baileys.log rotation
+	const logPath = path.join(tmpDir, 'accounts', 'hardening-test', 'baileys.log')
+	fs.writeFileSync(logPath, Buffer.alloc(500, 65))
+	assert.equal(acc.rotateLogIfLarge(), false)
+	assert.equal(acc.rotateLogIfLarge(200), true)
+	assert.equal(fs.existsSync(logPath), false)
+	assert.equal(fs.existsSync(`${logPath}.1`), true)
 })
 
 fs.rmSync(tmpDir, { recursive: true, force: true })

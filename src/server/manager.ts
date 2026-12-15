@@ -303,6 +303,7 @@ export class AccountManager extends EventEmitter {
 				: {}),
 			...(m.isViewOnce ? { isViewOnce: true } : {}),
 			...(m.isDeleted ? { isDeleted: true, deletedAt: m.deletedAt } : {}),
+			...(m.mediaRemoved ? { mediaRemoved: true } : {}),
 			...(reactionCounts.size
 				? { reactions: [...reactionCounts.entries()].map(([emoji, count]) => ({ emoji, count })) }
 				: {}),
