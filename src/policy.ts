@@ -6,7 +6,7 @@ import { jidNormalizedUser } from 'baileys'
 export const DATA_DIR = path.resolve(process.env.STUDY_WA_DATA ?? 'data')
 const POLICY_FILE = path.join(DATA_DIR, 'policy.json')
 
-export type CallMode = 'everyone' | 'allowlist'
+export type CallMode = 'everyone' | 'blocklist' | 'allowlist'
 
 export interface AccountPolicy {
 	/** Contacts/groups that get real read receipts. Everyone else is "read locally" only. */
@@ -14,15 +14,19 @@ export interface AccountPolicy {
 	calls: {
 		mode: CallMode
 		allowlist: string[]
+		/** Contacts whose calls are silenced/logged when mode is 'blocklist'. */
+		blocklist: string[]
 		/** When mode is 'allowlist': also allow callers not in your contacts? */
 		allowUnknown: boolean
 	}
 	/** Chats whose messages go to the holding area instead of the inbox. */
 	holdChats: string[]
-	/** Study mode on: call rules and hold rules apply. Off: every call rings, nothing is held. Receipt rules always apply. */
+	/** Study mode on: call rules and hold rules apply. Off: every call alerts, nothing is held. Receipt rules always apply. */
 	studyMode: boolean
 	/** Connect this account automatically at startup. */
 	keepOnline: boolean
+	/** Import old chat history messages during initial link? False = sync only contacts & groups. */
+	syncHistoryMessages: boolean
 }
 
 export interface PolicyFile {
@@ -31,10 +35,11 @@ export interface PolicyFile {
 
 export const defaultPolicy = (): AccountPolicy => ({
 	receiptAllowlist: [],
-	calls: { mode: 'everyone', allowlist: [], allowUnknown: false },
+	calls: { mode: 'blocklist', allowlist: [], blocklist: [], allowUnknown: false },
 	holdChats: [],
 	studyMode: true,
-	keepOnline: true
+	keepOnline: true,
+	syncHistoryMessages: false
 })
 
 /**
@@ -55,7 +60,15 @@ export function loadPolicy(): PolicyFile {
 	for (const id of Object.keys(raw.accounts ?? {})) {
 		const d = defaultPolicy()
 		const a = raw.accounts[id]
-		raw.accounts[id] = { ...d, ...a, calls: { ...d.calls, ...a.calls } }
+		raw.accounts[id] = {
+			...d,
+			...a,
+			calls: {
+				...d.calls,
+				...(a.calls ?? {}),
+				blocklist: a.calls?.blocklist ?? []
+			}
+		}
 	}
 	return { accounts: raw.accounts ?? {} }
 }
@@ -68,7 +81,7 @@ export function savePolicy(policy: PolicyFile) {
 }
 
 /**
- * Only one program (the CLI or the desktop app) may use the data folder at a time:
+ * Only one program (CLI, web server, or desktop app) may use the data folder at a time:
  * two copies with the same login make WhatsApp drop one of them.
  */
 export function acquireDataLock(who: string) {
@@ -88,9 +101,18 @@ export function acquireDataLock(who: string) {
 		if (e.code !== 'ENOENT' && !(e instanceof SyntaxError)) throw e
 	}
 	fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, who }))
-	process.on('exit', () => {
+	const release = () => {
 		try {
 			if (JSON.parse(fs.readFileSync(lock, 'utf8')).pid === process.pid) fs.rmSync(lock)
 		} catch {}
+	}
+	process.on('exit', release)
+	process.on('SIGINT', () => {
+		release()
+		process.exit(0)
+	})
+	process.on('SIGTERM', () => {
+		release()
+		process.exit(0)
 	})
 }

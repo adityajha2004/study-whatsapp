@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+	<meta charset="UTF-8" />
+	<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+	<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'" />
+	<title>Study WhatsApp</title>
+	<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+	<div id="call-banner" hidden></div>
+	<div id="app">
+		<nav id="rail" aria-label="Accounts"></nav>
+		<aside id="sidebar">
+			<div id="sidebar-head"></div>
+			<div id="sidebar-search-wrap" hidden>
+				<form id="sidebar-search-form" class="wa-search">
+					<span class="wa-search-icon" aria-hidden="true">🔍</span>
+					<input id="sidebar-search-input" type="text" placeholder="Search or start a new chat (+91…)" autocomplete="off" />
+					<button id="sidebar-search-clear" type="button" class="icon-btn-sm" hidden title="Clear">×</button>
+				</form>
+				<div id="sidebar-filters" class="filter-pills"></div>
+			</div>
+			<div id="sidebar-list" class="chat-list"></div>
+		</aside>
+		<main id="chat">
+			<div id="chat-empty" class="wa-welcome"></div>
+			<div id="chat-active" hidden>
+				<header id="chat-header" class="chat-head"></header>
+				<div id="chat-notice" class="notice" hidden></div>
+				<div id="chat-messages" class="messages"></div>
+				<footer id="chat-compose" class="compose">
+					<div id="compose-emoji-bar" class="emoji-bar" hidden></div>
+					<div class="compose-as" id="compose-as"></div>
+					<form id="compose-form" class="compose-form">
+						<button type="button" id="emoji-toggle" class="icon-btn" title="Insert emoji">😊</button>
+						<textarea id="compose-input" rows="1" placeholder="Type a message"></textarea>
+						<button type="submit" id="compose-send" class="send-btn" title="Send message">➤</button>
+					</form>
+				</footer>
+			</div>
+		</main>
+		<section id="panel" hidden></section>
+	</div>
+	<div id="modal-root"></div>
+	<div id="toasts"></div>
+	<script src="app.js"></script>
+</body>
+</html>

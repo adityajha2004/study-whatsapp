@@ -3,13 +3,15 @@ import path from 'node:path'
 import { EventEmitter } from 'node:events'
 import pino from 'pino'
 import makeWASocket, {
+	ALL_WA_PATCH_NAMES,
 	Browsers,
 	DisconnectReason,
+	downloadMediaMessage,
+	fetchLatestBaileysVersion,
 	isJidGroup,
 	isLidUser,
 	jidNormalizedUser,
 	useMultiFileAuthState,
-	ALL_WA_PATCH_NAMES,
 	type Contact,
 	type WACallEvent,
 	type WAMessage,
@@ -17,7 +19,16 @@ import makeWASocket, {
 	type WASocket
 } from 'baileys'
 import { DATA_DIR, type AccountPolicy } from './policy.js'
-import { EventLog } from './store.js'
+import { EventLog, writeJsonAtomic } from './store.js'
+
+export interface StoredMedia {
+	kind: 'image' | 'video' | 'audio' | 'sticker' | 'document'
+	fileName: string
+	mimetype: string
+	originalName?: string
+	size?: number
+	ptt?: boolean
+}
 
 export interface StoredMessage {
 	id: string
@@ -31,6 +42,12 @@ export interface StoredMessage {
 	readLocally: boolean
 	/** For messages you sent: highest receipt seen from the other side. */
 	status?: 'sent' | 'delivered' | 'read' | 'played'
+	media?: StoredMedia
+	isViewOnce?: boolean
+	isDeleted?: boolean
+	deletedAt?: number
+	/** Map of normalized sender JID -> emoji reaction string. */
+	reactions?: Record<string, string>
 }
 
 export interface ContactInfo {
@@ -42,6 +59,20 @@ export interface ContactInfo {
 	name?: string
 	/** Name the person set for themselves. */
 	notify?: string
+	/** True if this contact appeared in synced chat history or exchanged messages. */
+	hasChatHistory?: boolean
+}
+
+export interface ChatMeta {
+	jid: string
+	isGroup: boolean
+	lastTs: number
+}
+
+export interface GroupInfo {
+	jid: string
+	subject: string
+	participantCount: number
 }
 
 export type AccountState = 'connecting' | 'qr' | 'open' | 'closed' | 'logged-out'
@@ -58,12 +89,26 @@ export interface CallAttempt {
 
 /** Receipt types that tell the sender you read/played something. */
 const READ_TYPES = new Set(['read', 'read-self', 'played'])
+const MAX_MEDIA_BYTES = 25 * 1024 * 1024 // 25 MB safety cap for local caching
+
+let cachedWaVersion: [number, number, number] | undefined
+async function getWaVersion(): Promise<[number, number, number] | undefined> {
+	if (cachedWaVersion) return cachedWaVersion
+	try {
+		const { version } = await fetchLatestBaileysVersion()
+		cachedWaVersion = version
+		return version
+	} catch {
+		return undefined
+	}
+}
 
 /**
- * One linked WhatsApp account: its own socket, auth folder, logs and policy.
+ * One linked WhatsApp account: its own socket, auth folder, media cache, logs and policy.
  *
  * Emits: 'status' (text), 'state' (AccountState), 'qr' (raw QR string),
  * 'message' (StoredMessage, incoming live only), 'chat-updated' (chat JID, any change),
+ * 'contacts-updated', 'groups-updated', 'history',
  * 'call' (CallAttempt, allowed only), 'blocked-call' (CallAttempt), 'held' (StoredMessage),
  * 'self-read' (chat JID).
  */
@@ -79,14 +124,22 @@ export class Account extends EventEmitter {
 		this.emit('state', s)
 	}
 	readonly log: EventLog
-	readonly messages = new Map<string, StoredMessage[]>() // chat -> messages
+	readonly messages = new Map<string, StoredMessage[]>() // canonical chat JID -> messages
 	readonly held = new Map<string, StoredMessage[]>()
 	readonly knownContacts = new Set<string>()
 	readonly chatNames = new Map<string, string>()
 	/** Address-book and WhatsApp contacts, keyed by their best JID. */
 	readonly contacts = new Map<string, ContactInfo>()
+	/** Synced chats (even when chat message history isn't loaded). */
+	readonly knownChats = new Map<string, ChatMeta>()
+	/** Groups this account participates in. */
+	readonly groups = new Map<string, GroupInfo>()
 	private stopped = false
 	private retry = 0
+	private reconnectTimer?: NodeJS.Timeout
+	private cachedReadReceiptsPrivacy?: string
+	private lastGroupSyncAt = 0
+	private sockLogger?: pino.Logger
 
 	constructor(
 		readonly id: string,
@@ -101,31 +154,18 @@ export class Account extends EventEmitter {
 		return path.join(DATA_DIR, 'accounts', this.id)
 	}
 
+	get mediaDir() {
+		return path.join(this.dir, 'media')
+	}
+
 	/** Is this account's login saved on disk? */
 	get isLinked() {
 		return fs.existsSync(path.join(this.dir, 'auth', 'creds.json'))
 	}
 
-	// ---------- persistence (JSONL logs; SQLite in Stage 3) ----------
+	// ---------- persistence ----------
 
 	private restore() {
-		const reads = new Set(this.log.read<{ ids: string[] }>('local-reads').flatMap(r => r.ids))
-		const released = new Set(this.log.read<{ ids: string[] }>('released').flatMap(r => r.ids))
-		const load = (stream: 'messages' | 'held') => {
-			for (const m of this.log.read<StoredMessage>(stream)) {
-				if (!m.chat || !m.id) continue
-				// Entries from before keys were logged can't get receipts; treat them as already read.
-				m.readLocally = m.fromMe || !m.key || reads.has(m.id)
-				const bucket = stream === 'held' && !released.has(m.id) ? this.held : this.messages
-				this.insert(bucket, m)
-			}
-		}
-		load('messages')
-		load('held')
-		try {
-			const names = JSON.parse(fs.readFileSync(path.join(this.dir, 'names.json'), 'utf8')) as Record<string, string>
-			for (const [j, n] of Object.entries(names)) this.chatNames.set(j, n)
-		} catch {}
 		try {
 			const list = JSON.parse(fs.readFileSync(path.join(this.dir, 'contacts.json'), 'utf8')) as ContactInfo[]
 			for (const c of list) {
@@ -134,10 +174,71 @@ export class Account extends EventEmitter {
 				if (c.lid && c.phone) this.lidToPn.set(c.lid, `${c.phone}@s.whatsapp.net`)
 			}
 		} catch {}
+		try {
+			const names = JSON.parse(fs.readFileSync(path.join(this.dir, 'names.json'), 'utf8')) as Record<string, string>
+			for (const [j, n] of Object.entries(names)) this.chatNames.set(j, n)
+		} catch {}
+		try {
+			const chats = JSON.parse(fs.readFileSync(path.join(this.dir, 'chats.json'), 'utf8')) as ChatMeta[]
+			for (const c of chats) if (c.jid) this.knownChats.set(this.canonicalJid(c.jid), c)
+		} catch {}
+		try {
+			const groups = JSON.parse(fs.readFileSync(path.join(this.dir, 'groups.json'), 'utf8')) as GroupInfo[]
+			for (const g of groups) {
+				if (!g.jid) continue
+				this.groups.set(g.jid, g)
+				if (g.subject) this.chatNames.set(g.jid, g.subject)
+			}
+		} catch {}
+
+		const reads = new Set(this.log.read<{ ids: string[] }>('local-reads').flatMap(r => r.ids ?? []))
+		const released = new Set(this.log.read<{ ids: string[] }>('released').flatMap(r => r.ids ?? []))
+		const load = (stream: 'messages' | 'held') => {
+			for (const m of this.log.read<StoredMessage>(stream)) {
+				if (!m.chat || !m.id) continue
+				m.chat = this.canonicalJid(m.chat)
+				m.readLocally = m.fromMe || !m.key || reads.has(m.id)
+				const bucket = stream === 'held' && !released.has(m.id) ? this.held : this.messages
+				this.insert(bucket, m)
+			}
+		}
+		load('messages')
+		load('held')
+
+		// Replay outgoing receipt statuses so blue ticks survive restarts.
+		const rank: Record<string, number> = { sent: 1, delivered: 2, read: 3, played: 4 }
+		for (const r of this.log.read<{ chat?: string; messageId?: string; status?: string }>('receipts')) {
+			if (!r.messageId || !r.status || !(r.status in rank)) continue
+			const msg = this.findMessageById(r.messageId, r.chat)
+			if (!msg || !msg.fromMe) continue
+			if (rank[r.status] > rank[msg.status ?? 'sent']) {
+				msg.status = r.status as StoredMessage['status']
+			}
+		}
+
+		// Replay anti-delete markers.
+		for (const d of this.log.read<{ chat?: string; messageId?: string; deletedAt?: number }>('deletes')) {
+			if (!d.messageId) continue
+			const msg = this.findMessageById(d.messageId, d.chat)
+			if (msg) {
+				msg.isDeleted = true
+				msg.deletedAt = d.deletedAt ?? Date.now()
+			}
+		}
+
+		// Replay emoji reactions.
+		for (const r of this.log.read<{ chat?: string; messageId?: string; sender?: string; emoji?: string }>('reactions')) {
+			if (!r.messageId || !r.sender) continue
+			const msg = this.findMessageById(r.messageId, r.chat)
+			if (!msg) continue
+			msg.reactions ??= {}
+			if (r.emoji) msg.reactions[r.sender] = r.emoji
+			else delete msg.reactions[r.sender]
+		}
 	}
 
 	/** Merge contacts from history sync, settings sync or live updates. */
-	upsertContacts(list: Partial<Contact>[]) {
+	upsertContacts(list: Partial<Contact>[], markChatHistory = false) {
 		let changed = false
 		for (const c of list) {
 			if (!c.id) continue
@@ -147,7 +248,6 @@ export class Account extends EventEmitter {
 			const pnJid = c.phoneNumber ? jidNormalizedUser(c.phoneNumber) : id.endsWith('@s.whatsapp.net') ? id : lid && this.lidToPn.get(lid)
 			if (lid && pnJid) this.lidToPn.set(lid, pnJid)
 			const key = pnJid ?? id
-			// The same person may already be stored under their LID.
 			const prev = this.contacts.get(key) ?? (lid ? this.contacts.get(lid) : undefined)
 			if (prev && prev.jid !== key) this.contacts.delete(prev.jid)
 			const next: ContactInfo = {
@@ -155,13 +255,13 @@ export class Account extends EventEmitter {
 				lid: lid ?? prev?.lid,
 				phone: pnJid?.split('@')[0] ?? prev?.phone,
 				name: c.name || prev?.name,
-				notify: c.notify || c.verifiedName || prev?.notify
+				notify: c.notify || c.verifiedName || prev?.notify,
+				hasChatHistory: markChatHistory || prev?.hasChatHistory || undefined
 			}
 			if (JSON.stringify(prev) === JSON.stringify(next)) continue
 			this.contacts.set(key, next)
 			changed = true
 			for (const j of [key, lid]) if (j) this.knownContacts.add(j)
-			// A saved name always wins; a self-chosen name only fills gaps.
 			for (const j of [key, lid]) {
 				if (!j) continue
 				if (next.name) this.setName(j, next.name)
@@ -174,12 +274,67 @@ export class Account extends EventEmitter {
 		}
 	}
 
-	/** Ask WhatsApp to resend address-book names and other settings. */
+	/** Manual address-book resync (never called automatically on reconnect to minimize ban risk). */
 	async syncContacts() {
 		if (!this.sock || this.state !== 'open') throw new Error(`${this.id} is not connected.`)
 		const before = this.contacts.size
-		await this.sock.resyncAppState(ALL_WA_PATCH_NAMES, true)
+		await this.sock.resyncAppState(ALL_WA_PATCH_NAMES, false)
 		return { before, after: this.contacts.size }
+	}
+
+	/** Fetch all groups where this account is a participant (rate-limited to avoid ban risk). */
+	async syncGroups(force = false) {
+		if (!this.sock || this.state !== 'open') throw new Error(`${this.id} is not connected.`)
+		const now = Date.now()
+		if (!force && now - this.lastGroupSyncAt < 60_000) {
+			return { before: this.groups.size, after: this.groups.size }
+		}
+		this.lastGroupSyncAt = now
+		const before = this.groups.size
+		const all = await this.sock.groupFetchAllParticipating()
+		for (const g of Object.values(all)) {
+			const jid = jidNormalizedUser(g.id)
+			const info: GroupInfo = {
+				jid,
+				subject: g.subject || jid.split('@')[0],
+				participantCount: g.participants?.length ?? 0
+			}
+			this.groups.set(jid, info)
+			this.setName(jid, info.subject)
+			this.touchChat(jid, true, this.knownChats.get(jid)?.lastTs ?? 0)
+		}
+		this.saveSoon()
+		this.emit('groups-updated')
+		this.emit('chat-updated', '')
+		return { before, after: this.groups.size }
+	}
+
+	private touchChat(rawJid: string, isGroup: boolean, ts = 0) {
+		const jid = this.canonicalJid(rawJid)
+		if (jid === 'status@broadcast' || jid.endsWith('@broadcast') || jid.endsWith('@newsletter')) return
+		const prev = this.knownChats.get(jid)
+		const nextTs = Math.max(prev?.lastTs ?? 0, ts)
+		if (!prev || prev.lastTs !== nextTs) {
+			this.knownChats.set(jid, { jid, isGroup, lastTs: nextTs })
+			this.saveSoon()
+		}
+	}
+
+	private findMessageById(id: string, hintChat?: string | null): StoredMessage | undefined {
+		if (hintChat) {
+			const canon = this.canonicalJid(hintChat)
+			for (const bucket of [this.messages, this.held]) {
+				const found = bucket.get(canon)?.find(m => m.id === id) ?? bucket.get(hintChat)?.find(m => m.id === id)
+				if (found) return found
+			}
+		}
+		for (const bucket of [this.messages, this.held]) {
+			for (const list of bucket.values()) {
+				const found = list.find(m => m.id === id)
+				if (found) return found
+			}
+		}
+		return undefined
 	}
 
 	/** Insert unless already present (reconnects can replay messages). Returns false for duplicates. */
@@ -190,6 +345,8 @@ export class Account extends EventEmitter {
 		list.push(m)
 		if (list.length > 1 && list[list.length - 2].ts > m.ts) list.sort((a, b) => a.ts - b.ts)
 		bucket.set(m.chat, list)
+		// Only bump chat recency for visible inbox messages; held messages stay completely silent.
+		if (bucket === this.messages) this.touchChat(m.chat, !!isJidGroup(m.chat), m.ts)
 		return true
 	}
 
@@ -200,32 +357,53 @@ export class Account extends EventEmitter {
 		this.saveSoon()
 	}
 
+	private saveNow() {
+		clearTimeout(this.saveTimer)
+		this.saveTimer = undefined
+		writeJsonAtomic(path.join(this.dir, 'names.json'), Object.fromEntries(this.chatNames))
+		writeJsonAtomic(path.join(this.dir, 'contacts.json'), [...this.contacts.values()])
+		writeJsonAtomic(path.join(this.dir, 'chats.json'), [...this.knownChats.values()])
+		writeJsonAtomic(path.join(this.dir, 'groups.json'), [...this.groups.values()])
+	}
+
 	private saveSoon() {
 		clearTimeout(this.saveTimer)
-		this.saveTimer = setTimeout(() => {
-			fs.mkdirSync(this.dir, { recursive: true })
-			fs.writeFileSync(path.join(this.dir, 'names.json'), JSON.stringify(Object.fromEntries(this.chatNames)))
-			fs.writeFileSync(path.join(this.dir, 'contacts.json'), JSON.stringify([...this.contacts.values()]))
-		}, 1500)
+		this.saveTimer = setTimeout(() => this.saveNow(), 1500)
 	}
 
 	get policy() {
 		return this.getPolicy()
 	}
 
-	async connect() {
+	async connect(force = false) {
+		if (!force && (this.state === 'connecting' || this.state === 'open' || this.state === 'qr')) return
+		clearTimeout(this.reconnectTimer)
+		this.reconnectTimer = undefined
+		if (this.sock) {
+			try {
+				this.sock.end(undefined)
+			} catch {}
+			this.sock = undefined
+		}
+
 		this.stopped = false
+		this.cachedReadReceiptsPrivacy = undefined
 		this.state = 'connecting'
-		const { state, saveCreds } = await useMultiFileAuthState(path.join(DATA_DIR, 'accounts', this.id, 'auth'))
+
+		const { state, saveCreds } = await useMultiFileAuthState(path.join(this.dir, 'auth'))
 		const logger = pino(
 			{ level: process.env.LOG_LEVEL ?? 'info' },
-			pino.destination({ dest: path.join(DATA_DIR, 'accounts', this.id, 'baileys.log'), mkdir: true, sync: false })
+			pino.destination({ dest: path.join(this.dir, 'baileys.log'), mkdir: true, sync: false })
 		)
+		this.sockLogger = logger
 
+		const version = await getWaVersion()
 		const sock = makeWASocket({
 			auth: state,
 			logger,
-			browser: Browsers.windows('Desktop'),
+			...(version ? { version } : {}),
+			// Standard Chrome-on-Windows browser fingerprint to reduce device_removed risk.
+			browser: Browsers.windows('Chrome'),
 			// Do not announce "online" just because the client connected.
 			markOnlineOnConnect: false,
 			syncFullHistory: false
@@ -236,6 +414,8 @@ export class Account extends EventEmitter {
 		sock.ev.on('creds.update', saveCreds)
 
 		sock.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
+			// Ignore events from a superseded socket instance.
+			if (this.sock !== sock) return
 			if (qr) {
 				this.state = 'qr'
 				this.emit('status', `scan this QR in WhatsApp > Linked devices > Link a device`)
@@ -245,68 +425,131 @@ export class Account extends EventEmitter {
 				this.state = 'open'
 				this.retry = 0
 				this.emit('status', `connected as ${sock.user?.id}`)
+				// First time connected with no groups cached yet: fetch participating groups once.
+				if (this.groups.size === 0) {
+					setTimeout(() => {
+						if (this.sock === sock && this.state === 'open') {
+							this.syncGroups(false).catch(() => {})
+						}
+					}, 4000)
+				}
 			}
 			if (connection === 'close') {
 				const code = (lastDisconnect?.error as any)?.output?.statusCode
-				// Never finished linking and the QR codes expired: stop instead of printing QR codes forever.
 				if (!state.creds.me && !this.stopped) {
 					this.state = 'closed'
 					this.stopped = true
-					this.emit('status', `QR codes expired before this account was linked. Type \`add ${this.id}\` to try again, or \`forget ${this.id}\` to remove it.`)
+					this.emit('status', `QR code expired before this account was linked. Click Link to generate a fresh QR.`)
 					return
 				}
 				if (code === DisconnectReason.loggedOut) {
 					this.state = 'logged-out'
 					this.stopped = true
-					// The old keys are useless now; clear them so `add <name>` shows a fresh QR.
-					fs.rmSync(path.join(DATA_DIR, 'accounts', this.id, 'auth'), { recursive: true, force: true })
-					const why = (lastDisconnect?.error as any)?.data?.tag === 'conflict' || String(lastDisconnect?.error).includes('conflict')
-						? 'the device was removed from WhatsApp > Linked devices (by the phone or by WhatsApp)'
-						: 'WhatsApp ended the session'
-					this.emit('status', `unlinked: ${why}. Type \`add ${this.id}\` to link again, or \`forget ${this.id}\` to remove it.`)
+					fs.rmSync(path.join(this.dir, 'auth'), { recursive: true, force: true })
+					const why =
+						(lastDisconnect?.error as any)?.data?.tag === 'conflict' || String(lastDisconnect?.error).includes('conflict')
+							? 'the device was removed from WhatsApp > Linked devices (by the phone or by WhatsApp)'
+							: 'WhatsApp ended the session'
+					this.emit('status', `unlinked: ${why}. Click Link to reconnect with a fresh QR.`)
 					return
 				}
 				this.state = 'closed'
 				if (this.stopped) return
-				const delay = Math.min(30_000, 1000 * 2 ** this.retry++)
-				this.emit('status', `disconnected (${code ?? 'unknown'}), reconnecting in ${delay / 1000}s`)
-				setTimeout(() => this.connect().catch(e => this.emit('status', `reconnect failed: ${e}`)), delay)
+				const delay = Math.min(60_000, 2000 * 2 ** Math.min(this.retry++, 5))
+				this.emit('status', `disconnected (${code ?? 'unknown'}), reconnecting in ${Math.round(delay / 1000)}s`)
+				clearTimeout(this.reconnectTimer)
+				this.reconnectTimer = setTimeout(() => {
+					this.reconnectTimer = undefined
+					if (!this.stopped) this.connect(true).catch(e => this.emit('status', `reconnect failed: ${e}`))
+				}, delay)
 			}
 		})
 
 		sock.ev.on('contacts.upsert', contacts => this.upsertContacts(contacts))
 		sock.ev.on('contacts.update', contacts => this.upsertContacts(contacts))
 
-		// Sent once, right after linking: recent chats, contacts and messages.
+		// Sent right after linking: sync contacts with chat history & participating groups.
 		sock.ev.on('messaging-history.set', async ({ chats, contacts, messages, lidPnMappings }) => {
-			for (const m of lidPnMappings ?? []) if (m.lid && m.pn) this.lidToPn.set(jidNormalizedUser(m.lid), jidNormalizedUser(m.pn))
-			this.upsertContacts(contacts)
-			for (const c of chats) if (c.id && c.name) this.setName(jidNormalizedUser(c.id), c.name)
-			for (const m of messages) await this.onMessage(m, false, true)
-			// Keep WhatsApp's own unread counts so old chats don't all look unread.
-			for (const c of chats) {
-				const n = c.unreadCount ?? 0
-				const list = c.id ? this.messages.get(c.id) : undefined
-				if (!list || n <= 0) continue
-				list.filter(m => !m.fromMe).slice(-n).forEach(m => (m.readLocally = false))
-				this.emit('chat-updated', c.id)
+			for (const m of lidPnMappings ?? []) {
+				if (m.lid && m.pn) this.lidToPn.set(jidNormalizedUser(m.lid), jidNormalizedUser(m.pn))
 			}
-			this.emit('history', { chats: chats.length, contacts: contacts.length, messages: messages.length })
+			this.upsertContacts(contacts)
+
+			const historyContacts: Partial<Contact>[] = []
+			for (const c of chats) {
+				if (!c.id) continue
+				const jid = this.canonicalJid(c.id)
+				if (jid === 'status@broadcast' || jid.endsWith('@broadcast') || jid.endsWith('@newsletter')) continue
+				const isGroup = !!isJidGroup(jid)
+				const ts = Number(c.conversationTimestamp ?? 0)
+				if (c.name) this.setName(jid, c.name)
+				this.touchChat(jid, isGroup, ts)
+				if (isGroup) {
+					if (!this.groups.has(jid)) {
+						this.groups.set(jid, { jid, subject: c.name || jid.split('@')[0], participantCount: 0 })
+					}
+				} else {
+					historyContacts.push({ id: jid, name: c.name ?? undefined })
+				}
+			}
+			if (historyContacts.length) this.upsertContacts(historyContacts, true)
+
+			// Only load old chat messages if explicitly enabled; default keeps only contacts & groups.
+			let importedMessages = 0
+			if (this.policy.syncHistoryMessages) {
+				for (const m of messages) {
+					await this.onMessage(m, false, true)
+					importedMessages++
+				}
+				for (const c of chats) {
+					const n = c.unreadCount ?? 0
+					const canon = c.id ? this.canonicalJid(c.id) : ''
+					const list = canon ? this.messages.get(canon) : undefined
+					if (!list || n <= 0) continue
+					list.filter(m => !m.fromMe).slice(-n).forEach(m => (m.readLocally = false))
+					this.emit('chat-updated', canon)
+				}
+			}
+			this.saveSoon()
+			this.emit('history', { chats: chats.length, contacts: this.contacts.size, groups: this.groups.size, messages: importedMessages })
+			this.emit('chat-updated', '')
 		})
-		sock.ev.on('connection.update', ({ connection }) => {
-			// First connection with no contacts yet: fetch address-book names once.
-			if (connection === 'open' && this.contacts.size === 0)
-				setTimeout(() => this.syncContacts().catch(() => {}), 5000)
-		})
+
 		sock.ev.on('chats.upsert', chats => {
-			for (const c of chats) if (c.name && c.id) this.setName(jidNormalizedUser(c.id), c.name)
+			for (const c of chats) {
+				if (!c.id) continue
+				const jid = this.canonicalJid(c.id)
+				if (c.name) this.setName(jid, c.name)
+				this.touchChat(jid, !!isJidGroup(jid), Number(c.conversationTimestamp ?? 0))
+			}
 		})
+
 		sock.ev.on('groups.upsert', groups => {
-			for (const g of groups) this.setName(g.id, g.subject)
+			for (const g of groups) {
+				const jid = jidNormalizedUser(g.id)
+				this.groups.set(jid, { jid, subject: g.subject || jid.split('@')[0], participantCount: g.participants?.length ?? 0 })
+				this.setName(jid, g.subject)
+				this.touchChat(jid, true, this.knownChats.get(jid)?.lastTs ?? 0)
+			}
+			this.saveSoon()
+			this.emit('groups-updated')
+		})
+
+		sock.ev.on('groups.update', updates => {
+			for (const g of updates) {
+				if (!g.id) continue
+				const jid = jidNormalizedUser(g.id)
+				const prev = this.groups.get(jid)
+				const subject = g.subject ?? prev?.subject ?? jid.split('@')[0]
+				this.groups.set(jid, { jid, subject, participantCount: prev?.participantCount ?? 0 })
+				if (g.subject) this.setName(jid, g.subject)
+			}
+			this.saveSoon()
+			this.emit('groups-updated')
 		})
 
 		sock.ev.on('messages.upsert', ({ messages, type }) => {
-			for (const m of messages) this.onMessage(m, type === 'notify')
+			for (const m of messages) void this.onMessage(m, type === 'notify')
 		})
 
 		// Incoming receipts for messages you sent (1:1): status 3 delivered, 4 read, 5 played.
@@ -315,29 +558,30 @@ export class Account extends EventEmitter {
 				if (!key.fromMe || update.status == null || update.status < 2) continue
 				this.setStatus(key, update.status)
 				if (update.status < 3) continue
+				const statusName = ({ 3: 'delivered', 4: 'read', 5: 'played' } as Record<number, string>)[update.status] ?? String(update.status)
 				this.log.append('receipts', {
-					chat: key.remoteJid,
+					chat: key.remoteJid ? this.canonicalJid(key.remoteJid) : key.remoteJid,
 					messageId: key.id,
-					status: ({ 3: 'delivered', 4: 'read', 5: 'played' } as Record<number, string>)[update.status] ?? update.status
+					status: statusName
 				})
 			}
 		})
-		// Per-participant receipts. Receipts from YOUR OWN devices (e.g. you opened the chat on
-		// your phone) are not someone else's read receipt; flag them, because they also mean
-		// the phone just sent blue ticks to that chat.
+
 		sock.ev.on('message-receipt.update', async receipts => {
 			for (const { key, receipt } of receipts) {
 				if (this.isMe(receipt.userJid)) {
 					if (!key.fromMe && receipt.readTimestamp) {
-						this.log.append('self-reads', { chat: key.remoteJid, messageId: key.id })
-						this.emit('self-read', key.remoteJid)
+						const chat = key.remoteJid ? this.canonicalJid(key.remoteJid) : ''
+						this.log.append('self-reads', { chat, messageId: key.id })
+						this.emit('self-read', chat)
 					}
 					continue
 				}
 				if (!key.fromMe) continue
 				if (receipt.readTimestamp) this.setStatus(key, 4)
+				else if (receipt.playedTimestamp) this.setStatus(key, 5)
 				this.log.append('receipts', {
-					chat: key.remoteJid,
+					chat: key.remoteJid ? this.canonicalJid(key.remoteJid) : key.remoteJid,
 					messageId: key.id,
 					user: receipt.userJid,
 					status: receipt.readTimestamp ? 'read' : receipt.playedTimestamp ? 'played' : 'delivered'
@@ -352,7 +596,7 @@ export class Account extends EventEmitter {
 
 	private setStatus(key: WAMessageKey, status: number) {
 		const names = ['sent', 'sent', 'sent', 'delivered', 'read', 'played'] as const
-		const m = key.remoteJid && this.messages.get(key.remoteJid)?.find(x => x.id === key.id)
+		const m = key.id ? this.findMessageById(key.id, key.remoteJid) : undefined
 		if (!m) return
 		const next = names[Math.min(status, 5)]
 		if (names.indexOf(next) > names.indexOf(m.status ?? 'sent') || !m.status) {
@@ -363,7 +607,13 @@ export class Account extends EventEmitter {
 
 	async disconnect() {
 		this.stopped = true
-		this.sock?.end(undefined)
+		clearTimeout(this.reconnectTimer)
+		this.reconnectTimer = undefined
+		this.saveNow()
+		try {
+			this.sock?.end(undefined)
+		} catch {}
+		this.sock = undefined
 		this.state = 'closed'
 	}
 
@@ -371,13 +621,19 @@ export class Account extends EventEmitter {
 
 	private readonly lidToPn = new Map<string, string>()
 
+	/** Map LID -> PN JID when known, always normalizing device suffixes. */
+	canonicalJid(jid: string): string {
+		const n = jidNormalizedUser(jid)
+		if (isLidUser(n)) return this.lidToPn.get(n) ?? n
+		return n
+	}
+
 	isMe(jid?: string | null): boolean {
 		if (!jid || !this.sock?.user) return false
 		const n = jidNormalizedUser(jid)
 		return n === jidNormalizedUser(this.sock.user.id) || (!!this.sock.user.lid && n === jidNormalizedUser(this.sock.user.lid))
 	}
 
-	/** Phone number for a JID if we know it (LIDs are mapped through Baileys' LID store). */
 	phoneOf(jid: string): string | undefined {
 		const pn = isLidUser(jid) ? this.lidToPn.get(jid) : jid.endsWith('@s.whatsapp.net') ? jid : undefined
 		return pn?.split('@')[0]
@@ -386,7 +642,6 @@ export class Account extends EventEmitter {
 	/** All JIDs (PN and LID forms) we can associate with a user, for policy matching. */
 	async identities(...jids: (string | null | undefined)[]): Promise<Set<string>> {
 		const out = new Set<string>()
-		// A LID paired with its phone-number form (e.g. key.remoteJid + key.remoteJidAlt).
 		const given = jids.filter((j): j is string => !!j).map(j => jidNormalizedUser(j))
 		const lid = given.find(j => isLidUser(j))
 		const pnGiven = given.find(j => j.endsWith('@s.whatsapp.net'))
@@ -396,16 +651,23 @@ export class Account extends EventEmitter {
 			const n = jidNormalizedUser(j)
 			out.add(n)
 			if (isLidUser(n)) {
-				const pn = await this.sock?.signalRepository.lidMapping.getPNForLID(n).catch(() => null)
-				if (pn) {
-					out.add(jidNormalizedUser(pn))
-					this.lidToPn.set(n, jidNormalizedUser(pn))
+				const cached = this.lidToPn.get(n)
+				if (cached) {
+					out.add(cached)
+				} else {
+					const pn = await this.sock?.signalRepository.lidMapping.getPNForLID(n).catch(() => null)
+					if (pn) {
+						const norm = jidNormalizedUser(pn)
+						out.add(norm)
+						this.lidToPn.set(n, norm)
+					}
 				}
 			} else if (n.endsWith('@s.whatsapp.net')) {
-				const lid = await this.sock?.signalRepository.lidMapping.getLIDForPN(n).catch(() => null)
-				if (lid) {
-					out.add(jidNormalizedUser(lid))
-					this.lidToPn.set(jidNormalizedUser(lid), n)
+				const lidMapped = await this.sock?.signalRepository.lidMapping.getLIDForPN(n).catch(() => null)
+				if (lidMapped) {
+					const norm = jidNormalizedUser(lidMapped)
+					out.add(norm)
+					this.lidToPn.set(norm, n)
 				}
 			}
 		}
@@ -417,25 +679,27 @@ export class Account extends EventEmitter {
 	}
 
 	displayName(jid: string) {
-		const pn = this.phoneOf(jid)
-		return this.chatNames.get(jid) ?? (pn && this.chatNames.get(`${pn}@s.whatsapp.net`)) ?? pn ?? jid.split('@')[0]
+		const canon = this.canonicalJid(jid)
+		const pn = this.phoneOf(canon)
+		return (
+			this.chatNames.get(canon) ??
+			this.chatNames.get(jid) ??
+			(pn && this.chatNames.get(`${pn}@s.whatsapp.net`)) ??
+			this.groups.get(canon)?.subject ??
+			pn ??
+			canon.split('@')[0]
+		)
 	}
 
-	// ---------- 1 + 5: receipt gate ----------
+	// ---------- receipt gate ----------
 
-	/** Is a real read receipt allowed for this message key? Groups only if the group itself is allowlisted. */
 	async receiptAllowed(key: WAMessageKey): Promise<boolean> {
 		const allow = this.policy.receiptAllowlist
-		if (key.remoteJid && isJidGroup(key.remoteJid)) return allow.includes(key.remoteJid)
+		if (key.remoteJid && isJidGroup(key.remoteJid)) return allow.includes(jidNormalizedUser(key.remoteJid))
 		const ids = await this.identities(key.remoteJid, key.remoteJidAlt)
 		return this.matches(ids, allow)
 	}
 
-	/**
-	 * Wrap every public path that can send a read/played receipt. Baileys has no internal
-	 * code path that sends these on its own (checked in v7.2.3, Socket/messages-send.js and
-	 * messages-recv.js), so guarding the public methods covers the whole client.
-	 */
 	private installReceiptGate(sock: WASocket) {
 		const origSendReceipts = sock.sendReceipts.bind(sock)
 		const origSendReceipt = sock.sendReceipt.bind(sock)
@@ -458,8 +722,11 @@ export class Account extends EventEmitter {
 		sock.readMessages = async keys => {
 			const allowed = await filter(keys)
 			if (!allowed.length) return
-			const privacy = await sock.fetchPrivacySettings()
-			await origSendReceipts(allowed, privacy.readreceipts === 'all' ? 'read' : 'read-self')
+			if (!this.cachedReadReceiptsPrivacy) {
+				const privacy = await sock.fetchPrivacySettings().catch(() => ({ readreceipts: 'all' }))
+				this.cachedReadReceiptsPrivacy = privacy.readreceipts ?? 'all'
+			}
+			await origSendReceipts(allowed, this.cachedReadReceiptsPrivacy === 'all' ? 'read' : 'read-self')
 		}
 		sock.sendReceipt = async (jid, participant, ids, type) => {
 			if (READ_TYPES.has(type as string)) {
@@ -470,16 +737,23 @@ export class Account extends EventEmitter {
 			}
 			return origSendReceipt(jid, participant, ids, type)
 		}
+		// Stealth presence gate: prevent accidental 'available' / 'composing' / 'recording' broadcasts.
+		const origPresence = sock.sendPresenceUpdate.bind(sock)
+		sock.sendPresenceUpdate = async (type, toJid) => {
+			if (type === 'available' || type === 'composing' || type === 'recording') return
+			return origPresence(type, toJid)
+		}
 	}
 
 	/** Mark messages read locally; send a real receipt only if the gate allows it. */
 	async markRead(chat: string): Promise<{ local: number; receiptSent: boolean }> {
-		const list = this.messages.get(chat) ?? []
+		const canon = this.canonicalJid(chat)
+		const list = this.messages.get(canon) ?? []
 		const unread = list.filter(m => !m.fromMe && !m.readLocally)
 		unread.forEach(m => (m.readLocally = true))
 		if (!unread.length) return { local: 0, receiptSent: false }
-		this.log.append('local-reads', { chat, ids: unread.map(m => m.id) })
-		this.emit('chat-updated', chat)
+		this.log.append('local-reads', { chat: canon, ids: unread.map(m => m.id) })
+		this.emit('chat-updated', canon)
 		const keys = unread.map(m => m.key).filter(Boolean)
 		if (!keys.length || !this.sock || this.state !== 'open') return { local: unread.length, receiptSent: false }
 		const allowed = await this.receiptAllowed(keys[0])
@@ -487,31 +761,110 @@ export class Account extends EventEmitter {
 		return { local: unread.length, receiptSent: allowed }
 	}
 
-	// ---------- 3a: holding area ----------
+	// ---------- messages, media, anti-delete & view-once ----------
+
+	private async downloadIncomingMedia(m: WAMessage, unwrapped: any, msgId: string): Promise<StoredMedia | undefined> {
+		const spec = extractMediaSpec(unwrapped)
+		if (!spec) return undefined
+		if (spec.size && spec.size > MAX_MEDIA_BYTES) return undefined
+		if (!this.sock) return undefined
+
+		try {
+			const buf = await downloadMediaMessage(
+				m,
+				'buffer',
+				{},
+				{
+					logger: this.sockLogger as any,
+					reuploadRequest: this.sock.updateMediaMessage
+				}
+			)
+			if (!buf || !buf.length || buf.length > MAX_MEDIA_BYTES) return undefined
+			fs.mkdirSync(this.mediaDir, { recursive: true })
+			const safeId = msgId.replace(/[^a-zA-Z0-9_-]/g, '_')
+			const ext = extFromMime(spec.mimetype, spec.originalName, spec.kind)
+			const fileName = `${safeId}.${ext}`
+			fs.writeFileSync(path.join(this.mediaDir, fileName), buf)
+			return {
+				kind: spec.kind,
+				fileName,
+				mimetype: spec.mimetype,
+				originalName: spec.originalName,
+				size: buf.length,
+				ptt: spec.ptt
+			}
+		} catch {
+			return undefined
+		}
+	}
 
 	private async onMessage(m: WAMessage, live: boolean, fromHistory = false) {
-		const chat = m.key.remoteJid
-		if (!chat || chat === 'status@broadcast' || !m.message) return
-		// Protocol/sync/reaction-only stanzas are not chat messages.
+		const rawChat = m.key.remoteJid
+		if (!rawChat || rawChat === 'status@broadcast' || !m.message) return
+
+		// Resolve LID <-> PN mapping up front so chats never fragment.
+		const ids = await this.identities(rawChat, m.key.remoteJidAlt)
+		const chat = this.canonicalJid(rawChat)
+
+		// 1) Anti-delete: intercept REVOKE protocol messages (type 0) and keep original text + media.
+		const protoMsg = m.message.protocolMessage
+		if (protoMsg) {
+			if (protoMsg.type === 0 && protoMsg.key?.id) {
+				const target = this.findMessageById(protoMsg.key.id, chat)
+				if (target && !target.isDeleted) {
+					target.isDeleted = true
+					target.deletedAt = Date.now()
+					this.log.append('deletes', { chat: target.chat, messageId: target.id, deletedAt: target.deletedAt })
+					this.emit('chat-updated', target.chat)
+				}
+			}
+			return
+		}
+
+		// 2) Emoji reactions: attach to target message instead of dropping.
+		const reaction = m.message.reactionMessage
+		if (reaction?.key?.id) {
+			const target = this.findMessageById(reaction.key.id, chat)
+			if (target) {
+				const reactor = m.key.fromMe ? 'me' : this.canonicalJid(m.key.participant ?? chat)
+				target.reactions ??= {}
+				if (reaction.text) target.reactions[reactor] = reaction.text
+				else delete target.reactions[reactor]
+				this.log.append('reactions', { chat: target.chat, messageId: target.id, sender: reactor, emoji: reaction.text ?? '' })
+				this.emit('chat-updated', target.chat)
+			}
+			return
+		}
+
+		// Skip non-chat system stanzas.
 		const kind = Object.keys(m.message).filter(k => k !== 'messageContextInfo' && k !== 'senderKeyDistributionMessage')
 		if (!kind.length || kind.every(k => IGNORED_KINDS.has(k))) return
+
+		const { inner, isViewOnce } = unwrapMessage(m.message)
+		const msgId = m.key.id!
+
+		// Download incoming media (always download view-once immediately before CDN URLs expire).
+		const media = await this.downloadIncomingMedia(m, inner, msgId)
+
 		const stored: StoredMessage = {
-			id: m.key.id!,
+			id: msgId,
 			chat,
-			sender: m.key.fromMe ? 'me' : (m.key.participant ?? chat),
+			sender: m.key.fromMe ? 'me' : this.canonicalJid(m.key.participant ?? chat),
 			fromMe: !!m.key.fromMe,
 			pushName: m.pushName ?? undefined,
-			text: messageText(m),
-			ts: Number(m.messageTimestamp ?? Date.now() / 1000),
+			text: messageText(m, inner),
+			ts: Number(m.messageTimestamp ?? Math.floor(Date.now() / 1000)),
 			key: m.key,
-			// History messages start as read; WhatsApp's unread count is applied afterwards.
 			readLocally: !!m.key.fromMe || fromHistory,
-			status: m.key.fromMe ? 'sent' : undefined
+			status: m.key.fromMe ? 'sent' : undefined,
+			...(media ? { media } : {}),
+			...(isViewOnce ? { isViewOnce: true } : {})
 		}
-		if (m.pushName && !isJidGroup(chat) && !m.key.fromMe && !this.chatNames.has(chat)) this.setName(chat, m.pushName)
 
-		const ids = await this.identities(chat, m.key.remoteJidAlt)
-		// Hold only applies while study mode is on, and never to your own messages.
+		if (m.pushName && !isJidGroup(chat) && !m.key.fromMe && !this.chatNames.has(chat)) {
+			this.setName(chat, m.pushName)
+		}
+
 		const isHeld = this.policy.studyMode && !stored.fromMe && this.matches(ids, this.policy.holdChats)
 		if (!this.insert(isHeld ? this.held : this.messages, stored)) return
 
@@ -522,9 +875,10 @@ export class Account extends EventEmitter {
 
 	/** Move held messages back into the inbox. Returns how many moved. */
 	release(chat?: string): number {
+		const target = chat ? this.canonicalJid(chat) : undefined
 		let n = 0
 		for (const [c, msgs] of [...this.held]) {
-			if (chat && c !== chat) continue
+			if (target && c !== target) continue
 			this.log.append('released', { chat: c, ids: msgs.map(m => m.id) })
 			if (!this.messages.has(c)) this.messages.set(c, [])
 			this.messages.get(c)!.push(...msgs)
@@ -536,13 +890,18 @@ export class Account extends EventEmitter {
 		return n
 	}
 
-	// ---------- 2a: call policy ----------
+	// ---------- call policy (blocklist / allowlist / everyone) ----------
 
 	async decideCall(c: WACallEvent): Promise<{ allowed: boolean; reason: string }> {
 		const rule = this.policy.calls
 		if (!this.policy.studyMode) return { allowed: true, reason: 'study mode off' }
 		if (rule.mode === 'everyone') return { allowed: true, reason: 'everyone allowed' }
 		const ids = await this.identities(c.from, c.callerPn)
+		if (rule.mode === 'blocklist') {
+			if (this.matches(ids, rule.blocklist)) return { allowed: false, reason: 'on call blocklist' }
+			return { allowed: true, reason: 'not on blocklist' }
+		}
+		// allowlist mode
 		if (this.matches(ids, rule.allowlist)) return { allowed: true, reason: 'on call allowlist' }
 		const known = [...ids].some(j => this.knownContacts.has(j))
 		if (!known && rule.allowUnknown) return { allowed: true, reason: 'unknown callers allowed' }
@@ -557,7 +916,7 @@ export class Account extends EventEmitter {
 		const { allowed, reason } = await this.decideCall(c)
 		const attempt: CallAttempt = {
 			callId: c.id,
-			from: c.callerPn ?? c.from,
+			from: this.canonicalJid(c.callerPn ?? c.from),
 			isVideo: !!c.isVideo,
 			isGroup: !!c.isGroup,
 			date: c.date.toISOString(),
@@ -565,26 +924,126 @@ export class Account extends EventEmitter {
 			reason
 		}
 		this.log.append('calls', { ...attempt, status: 'offer' })
-		// Blocked calls are NOT rejected: rejectCall() tells the caller you declined.
+		// Blocked calls are logged silently (never send rejectCall, which alerts the caller).
 		this.emit(allowed ? 'call' : 'blocked-call', attempt)
 	}
 }
 
-const IGNORED_KINDS = new Set(['protocolMessage', 'reactionMessage', 'pollUpdateMessage', 'keepInChatMessage', 'encReactionMessage'])
+const IGNORED_KINDS = new Set(['pollUpdateMessage', 'keepInChatMessage', 'encReactionMessage'])
 
-export function messageText(m: WAMessage): string {
-	const msg = m.message!
-	const inner = msg.ephemeralMessage?.message ?? msg.viewOnceMessageV2?.message ?? msg
+function unwrapMessage(msg: any): { inner: any; isViewOnce: boolean } {
+	let cur = msg
+	let isViewOnce = false
+	for (let i = 0; i < 4; i++) {
+		if (cur?.ephemeralMessage?.message) {
+			cur = cur.ephemeralMessage.message
+			continue
+		}
+		if (cur?.viewOnceMessage?.message) {
+			isViewOnce = true
+			cur = cur.viewOnceMessage.message
+			continue
+		}
+		if (cur?.viewOnceMessageV2?.message) {
+			isViewOnce = true
+			cur = cur.viewOnceMessageV2.message
+			continue
+		}
+		if (cur?.viewOnceMessageV2Extension?.message) {
+			isViewOnce = true
+			cur = cur.viewOnceMessageV2Extension.message
+			continue
+		}
+		if (cur?.documentWithCaptionMessage?.message) {
+			cur = cur.documentWithCaptionMessage.message
+			continue
+		}
+		break
+	}
+	if (cur?.imageMessage?.viewOnce || cur?.videoMessage?.viewOnce || cur?.audioMessage?.viewOnce) {
+		isViewOnce = true
+	}
+	return { inner: cur ?? msg, isViewOnce }
+}
+
+function extractMediaSpec(
+	inner: any
+): { kind: StoredMedia['kind']; mimetype: string; originalName?: string; size?: number; ptt?: boolean } | null {
+	if (inner.imageMessage) {
+		return {
+			kind: 'image',
+			mimetype: inner.imageMessage.mimetype || 'image/jpeg',
+			size: Number(inner.imageMessage.fileLength ?? 0) || undefined
+		}
+	}
+	if (inner.videoMessage) {
+		return {
+			kind: 'video',
+			mimetype: inner.videoMessage.mimetype || 'video/mp4',
+			size: Number(inner.videoMessage.fileLength ?? 0) || undefined
+		}
+	}
+	if (inner.audioMessage) {
+		return {
+			kind: 'audio',
+			mimetype: inner.audioMessage.mimetype || 'audio/ogg',
+			size: Number(inner.audioMessage.fileLength ?? 0) || undefined,
+			ptt: !!inner.audioMessage.ptt
+		}
+	}
+	if (inner.stickerMessage) {
+		return {
+			kind: 'sticker',
+			mimetype: inner.stickerMessage.mimetype || 'image/webp',
+			size: Number(inner.stickerMessage.fileLength ?? 0) || undefined
+		}
+	}
+	if (inner.documentMessage) {
+		return {
+			kind: 'document',
+			mimetype: inner.documentMessage.mimetype || 'application/octet-stream',
+			originalName: inner.documentMessage.fileName || undefined,
+			size: Number(inner.documentMessage.fileLength ?? 0) || undefined
+		}
+	}
+	return null
+}
+
+function extFromMime(mime: string, originalName: string | undefined, kind: StoredMedia['kind']): string {
+	if (originalName) {
+		const ext = path.extname(originalName).replace(/^\./, '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase()
+		if (ext && ext.length <= 8) return ext
+	}
+	const clean = mime.split(';')[0].trim().toLowerCase()
+	const map: Record<string, string> = {
+		'image/jpeg': 'jpg',
+		'image/png': 'png',
+		'image/webp': 'webp',
+		'image/gif': 'gif',
+		'video/mp4': 'mp4',
+		'video/webm': 'webm',
+		'audio/ogg': 'ogg',
+		'audio/mpeg': 'mp3',
+		'audio/mp4': 'm4a',
+		'application/pdf': 'pdf'
+	}
+	if (map[clean]) return map[clean]
+	return kind === 'image' ? 'jpg' : kind === 'video' ? 'mp4' : kind === 'audio' ? 'ogg' : kind === 'sticker' ? 'webp' : 'bin'
+}
+
+export function messageText(m: WAMessage, preUnwrapped?: any): string {
+	const inner = preUnwrapped ?? unwrapMessage(m.message!).inner
 	return (
 		inner.conversation ??
 		inner.extendedTextMessage?.text ??
 		inner.imageMessage?.caption ??
 		inner.videoMessage?.caption ??
+		inner.documentMessage?.caption ??
 		inner.documentMessage?.fileName ??
-		(inner.imageMessage ? '[image]' : undefined) ??
-		(inner.videoMessage ? '[video]' : undefined) ??
-		(inner.audioMessage ? '[voice/audio]' : undefined) ??
-		(inner.stickerMessage ? '[sticker]' : undefined) ??
+		(inner.imageMessage ? '📷 Photo' : undefined) ??
+		(inner.videoMessage ? '🎥 Video' : undefined) ??
+		(inner.audioMessage ? (inner.audioMessage.ptt ? '🎤 Voice message' : '🎵 Audio') : undefined) ??
+		(inner.stickerMessage ? '✨ Sticker' : undefined) ??
 		`[${Object.keys(inner)[0] ?? 'message'}]`
 	)
 }

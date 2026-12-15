@@ -1,0 +1,304 @@
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import http from 'node:http'
+import path from 'node:path'
+import type { AddressInfo } from 'node:net'
+import type { AccountManager } from './manager.js'
+
+export interface ServerOptions {
+	port: number
+	webDir: string
+}
+
+export interface RunningServer {
+	server: http.Server
+	port: number
+	token: string
+	baseUrl: string
+	authUrl: string
+	close: () => Promise<void>
+}
+
+const MIME: Record<string, string> = {
+	'.html': 'text/html; charset=utf-8',
+	'.css': 'text/css; charset=utf-8',
+	'.js': 'application/javascript; charset=utf-8',
+	'.json': 'application/json; charset=utf-8',
+	'.svg': 'image/svg+xml',
+	'.png': 'image/png',
+	'.jpg': 'image/jpeg',
+	'.jpeg': 'image/jpeg',
+	'.webp': 'image/webp',
+	'.gif': 'image/gif',
+	'.mp4': 'video/mp4',
+	'.webm': 'video/webm',
+	'.ogg': 'audio/ogg',
+	'.mp3': 'audio/mpeg',
+	'.m4a': 'audio/mp4',
+	'.pdf': 'application/pdf'
+}
+
+function parseCookies(header?: string): Record<string, string> {
+	const out: Record<string, string> = {}
+	if (!header) return out
+	for (const part of header.split(';')) {
+		const i = part.indexOf('=')
+		if (i < 0) continue
+		out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim())
+	}
+	return out
+}
+
+async function readJsonBody(req: http.IncomingMessage): Promise<any> {
+	const chunks: Buffer[] = []
+	let total = 0
+	for await (const chunk of req) {
+		const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+		total += buf.length
+		if (total > 1024 * 1024) throw new Error('Request body too large')
+		chunks.push(buf)
+	}
+	if (!chunks.length) return {}
+	return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+}
+
+function sendJson(res: http.ServerResponse, status: number, data: unknown) {
+	const body = JSON.stringify(data)
+	res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+	res.end(body)
+}
+
+export async function startServer(manager: AccountManager, opts: ServerOptions): Promise<RunningServer> {
+	const token = crypto.randomBytes(24).toString('hex')
+	const sseClients = new Set<http.ServerResponse>()
+
+	const onUiEvent = ({ event, payload }: { event: string; payload: unknown }) => {
+		const msg = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`
+		for (const client of sseClients) {
+			try {
+				client.write(msg)
+			} catch {
+				sseClients.delete(client)
+			}
+		}
+	}
+	manager.on('ui-event', onUiEvent)
+
+	const heartbeat = setInterval(() => {
+		for (const client of sseClients) {
+			try {
+				client.write(': ping\n\n')
+			} catch {
+				sseClients.delete(client)
+			}
+		}
+	}, 20_000)
+
+	const isAuthed = (req: http.IncomingMessage, url: URL): boolean => {
+		const cookies = parseCookies(req.headers.cookie)
+		if (cookies['swa_token'] === token) return true
+		if (req.headers['x-auth-token'] === token) return true
+		if (url.searchParams.get('token') === token) return true
+		return false
+	}
+
+	const server = http.createServer(async (req, res) => {
+		const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+		const method = req.method ?? 'GET'
+
+		// Exchange one-time URL token for an HttpOnly SameSite=Strict cookie and redirect cleanly.
+		if (method === 'GET' && url.pathname === '/' && url.searchParams.get('token') === token) {
+			res.writeHead(302, {
+				'Set-Cookie': `swa_token=${token}; HttpOnly; SameSite=Strict; Path=/`,
+				Location: '/'
+			})
+			res.end()
+			return
+		}
+
+		if (!isAuthed(req, url)) {
+			res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' })
+			res.end('Unauthorized. Open Study WhatsApp via the tokenized link printed in your terminal.')
+			return
+		}
+
+		// SSE real-time event stream.
+		if (method === 'GET' && url.pathname === '/api/events') {
+			res.writeHead(200, {
+				'Content-Type': 'text/event-stream',
+				'Cache-Control': 'no-cache',
+				Connection: 'keep-alive'
+			})
+			res.write(': connected\n\n')
+			sseClients.add(res)
+			req.on('close', () => sseClients.delete(res))
+			return
+		}
+
+		// Local media streaming with Range support for video/audio seeking.
+		const mediaMatch = url.pathname.match(/^\/api\/media\/([^/]+)\/([^/]+)$/)
+		if (method === 'GET' && mediaMatch) {
+			try {
+				const accId = decodeURIComponent(mediaMatch[1])
+				const fileName = path.basename(decodeURIComponent(mediaMatch[2]))
+				const acc = manager.get(accId)
+				const filePath = path.join(acc.mediaDir, fileName)
+				if (!fs.existsSync(filePath)) {
+					res.writeHead(404)
+					res.end('Not found')
+					return
+				}
+				const stat = fs.statSync(filePath)
+				const ext = path.extname(fileName).toLowerCase()
+				const contentType = MIME[ext] ?? 'application/octet-stream'
+				const range = req.headers.range
+				if (range) {
+					const m = range.match(/bytes=(\d+)-(\d*)/)
+					const start = m ? Number(m[1]) : 0
+					const end = m && m[2] ? Math.min(Number(m[2]), stat.size - 1) : stat.size - 1
+					if (start >= stat.size || start > end) {
+						res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` })
+						res.end()
+						return
+					}
+					res.writeHead(206, {
+						'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+						'Accept-Ranges': 'bytes',
+						'Content-Length': end - start + 1,
+						'Content-Type': contentType,
+						'Cache-Control': 'private, max-age=3600'
+					})
+					fs.createReadStream(filePath, { start, end }).pipe(res)
+				} else {
+					res.writeHead(200, {
+						'Content-Length': stat.size,
+						'Accept-Ranges': 'bytes',
+						'Content-Type': contentType,
+						'Cache-Control': 'private, max-age=3600'
+					})
+					fs.createReadStream(filePath).pipe(res)
+				}
+			} catch (e: any) {
+				res.writeHead(404)
+				res.end(e?.message ?? 'Not found')
+			}
+			return
+		}
+
+		// RPC-style JSON API: POST /api/<method> with { args: [...] }
+		if (method === 'POST' && url.pathname.startsWith('/api/')) {
+			const action = url.pathname.slice('/api/'.length)
+			try {
+				const body = await readJsonBody(req)
+				const args: any[] = Array.isArray(body?.args) ? body.args : []
+				const result = await dispatch(manager, action, args)
+				sendJson(res, 200, { ok: true, data: result ?? null })
+			} catch (e: any) {
+				sendJson(res, 400, { ok: false, error: e?.message ?? String(e) })
+			}
+			return
+		}
+
+		// Static web UI files.
+		if (method === 'GET') {
+			const rel = url.pathname === '/' ? 'index.html' : url.pathname.replace(/^\/+/, '')
+			const safe = path.normalize(rel).replace(/^(\.\.(\/|\\|$))+/, '')
+			const full = path.join(opts.webDir, safe)
+			if (full.startsWith(opts.webDir) && fs.existsSync(full) && fs.statSync(full).isFile()) {
+				const ext = path.extname(full).toLowerCase()
+				res.writeHead(200, {
+					'Content-Type': MIME[ext] ?? 'application/octet-stream',
+					'Cache-Control': 'no-store'
+				})
+				fs.createReadStream(full).pipe(res)
+				return
+			}
+		}
+
+		res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+		res.end('Not found')
+	})
+
+	await new Promise<void>((resolve, reject) => {
+		server.once('error', reject)
+		server.listen(opts.port, '127.0.0.1', () => resolve())
+	})
+
+	const actualPort = (server.address() as AddressInfo).port
+	const baseUrl = `http://127.0.0.1:${actualPort}`
+	const authUrl = `${baseUrl}/?token=${token}`
+
+	return {
+		server,
+		port: actualPort,
+		token,
+		baseUrl,
+		authUrl,
+		close: async () => {
+			clearInterval(heartbeat)
+			manager.off('ui-event', onUiEvent)
+			for (const c of sseClients) c.end()
+			sseClients.clear()
+			await new Promise<void>(resolve => server.close(() => resolve()))
+		}
+	}
+}
+
+async function dispatch(m: AccountManager, action: string, args: any[]): Promise<unknown> {
+	switch (action) {
+		case 'accounts':
+			return m.listAccounts()
+		case 'addAccount':
+			return m.addAccount(args[0])
+		case 'relink':
+			return m.relink(args[0])
+		case 'logout':
+			return m.logout(args[0])
+		case 'forget':
+			return m.forget(args[0])
+		case 'currentQr':
+			return m.getCurrentQr(args[0])
+		case 'chats':
+			return m.chatViews(m.get(args[0]))
+		case 'chat':
+			return m.chatView(m.get(args[0]), args[1])
+		case 'contacts':
+			return m.contactViews(m.get(args[0]))
+		case 'groups':
+			return m.groupViews(m.get(args[0]))
+		case 'syncContacts':
+			return m.get(args[0]).syncContacts()
+		case 'syncGroups':
+			return m.get(args[0]).syncGroups(true)
+		case 'messages':
+			return m.getMessages(args[0], args[1])
+		case 'setFocus':
+			return m.setFocus(!!args[0])
+		case 'openChat':
+			return m.openChat(args[0], args[1])
+		case 'send':
+			return m.send(args[0], args[1], args[2])
+		case 'resolveChat':
+			return m.resolveChat(args[0], args[1])
+		case 'policy':
+			return m.policyView(m.get(args[0]))
+		case 'setListed':
+			return m.setListed(args[0], args[1], args[2], args[3])
+		case 'setCallMode':
+			return m.setCallMode(args[0], args[1])
+		case 'setAllowUnknown':
+			return m.setAllowUnknown(args[0], args[1])
+		case 'setSyncHistory':
+			return m.setSyncHistory(args[0], args[1])
+		case 'setStudy':
+			return m.setStudy(args[0], args[1])
+		case 'calls':
+			return m.getCalls(args[0])
+		case 'receipts':
+			return m.getReceipts(args[0])
+		case 'release':
+			return m.release(args[0], args[1])
+		default:
+			throw new Error(`Unknown API method "${action}"`)
+	}
+}

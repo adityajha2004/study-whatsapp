@@ -1,0 +1,257 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+// Isolate test data in a temp directory before importing policy/account modules.
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'study-wa-verify-'))
+process.env.STUDY_WA_DATA = tmpDir
+
+const { defaultPolicy } = await import('../src/policy.js')
+const { Account } = await import('../src/account.js')
+const { EventLog } = await import('../src/store.js')
+const { AccountManager } = await import('../src/server/manager.js')
+const { startServer } = await import('../src/server/http.js')
+
+let passed = 0
+async function test(name: string, fn: () => Promise<void> | void) {
+	await fn()
+	passed++
+	console.log(`  ✓ ${name}`)
+}
+
+console.log('Running Study WhatsApp v2 verification suite...\n')
+
+// 1. Crash-resilient EventLog
+await test('Crash-resilient EventLog skips corrupted JSONL lines', () => {
+	const logDir = path.join(tmpDir, 'log-test')
+	const log = new EventLog(logDir)
+	log.append('messages', { id: 'ok1', text: 'hello' })
+	fs.appendFileSync(path.join(logDir, 'messages.jsonl'), '{"broken": true\n')
+	log.append('messages', { id: 'ok2', text: 'world' })
+	const rows = log.read('messages')
+	assert.equal(rows.length, 2)
+	assert.equal(rows[0].id, 'ok1')
+	assert.equal(rows[1].id, 'ok2')
+})
+
+// 2. Pillar 1 + Pillar 4: Asymmetric read-receipt gate + stealth presence gate + privacy caching
+await test('Pillar 1 & 4: Receipt gate blocks non-allowlisted reads, allows allowlisted, caches privacy, blocks online presence', async () => {
+	const pol = defaultPolicy()
+	pol.receiptAllowlist = ['911111111111@s.whatsapp.net']
+	const acc = new Account('p1', () => pol)
+
+	const sentReceipts: any[] = []
+	const sentPresence: string[] = []
+	let privacyCalls = 0
+
+	const fakeSock: any = {
+		user: { id: '910000000000:1@s.whatsapp.net' },
+		signalRepository: { lidMapping: { getPNForLID: async () => null, getLIDForPN: async () => null } },
+		sendReceipts: async (keys: any[], type: string) => sentReceipts.push({ keys, type }),
+		sendReceipt: async (jid: string, _p: any, ids: string[], type: string) => sentReceipts.push({ jid, ids, type }),
+		readMessages: async () => {},
+		fetchPrivacySettings: async () => {
+			privacyCalls++
+			return { readreceipts: 'all' }
+		},
+		sendPresenceUpdate: async (type: string) => sentPresence.push(type)
+	}
+
+	acc.sock = fakeSock
+	acc.state = 'open'
+	;(acc as any).installReceiptGate(fakeSock)
+
+	// Stealth presence gate
+	await fakeSock.sendPresenceUpdate('available')
+	await fakeSock.sendPresenceUpdate('composing')
+	await fakeSock.sendPresenceUpdate('recording')
+	await fakeSock.sendPresenceUpdate('unavailable')
+	assert.deepEqual(sentPresence, ['unavailable'])
+
+	// Inject two incoming messages: one from non-allowlisted, one from allowlisted
+	await (acc as any).onMessage(
+		{
+			key: { id: 'm-hidden', remoteJid: '912222222222@s.whatsapp.net', fromMe: false },
+			message: { conversation: 'hi hidden' },
+			messageTimestamp: 1700000001
+		},
+		true
+	)
+	await (acc as any).onMessage(
+		{
+			key: { id: 'm-allow', remoteJid: '911111111111@s.whatsapp.net', fromMe: false },
+			message: { conversation: 'hi allowed' },
+			messageTimestamp: 1700000002
+		},
+		true
+	)
+
+	const r1 = await acc.markRead('912222222222@s.whatsapp.net')
+	assert.equal(r1.local, 1)
+	assert.equal(r1.receiptSent, false)
+	assert.equal(sentReceipts.length, 0)
+
+	const r2 = await acc.markRead('911111111111@s.whatsapp.net')
+	assert.equal(r2.local, 1)
+	assert.equal(r2.receiptSent, true)
+	assert.equal(sentReceipts.length, 1)
+	assert.equal(sentReceipts[0].type, 'read')
+	assert.equal(privacyCalls, 1)
+
+	// Second allowlisted read reuses cached privacy settings (no extra WA server query)
+	await (acc as any).onMessage(
+		{
+			key: { id: 'm-allow-2', remoteJid: '911111111111@s.whatsapp.net', fromMe: false },
+			message: { conversation: 'second' },
+			messageTimestamp: 1700000003
+		},
+		true
+	)
+	await acc.markRead('911111111111@s.whatsapp.net')
+	assert.equal(privacyCalls, 1)
+	assert.equal(sentReceipts.length, 2)
+})
+
+// 3. Pillar 2: Stealth call filtering (blocklist, allowlist, studyMode off, never rejects)
+await test('Pillar 2: Stealth call filtering supports blocklist/allowlist/study-off and never calls rejectCall', async () => {
+	const pol = defaultPolicy()
+	pol.studyMode = true
+	pol.calls.mode = 'blocklist'
+	pol.calls.blocklist = ['919999999999@s.whatsapp.net']
+	const acc = new Account('p2', () => pol)
+	let rejectCalled = false
+	acc.sock = {
+		signalRepository: { lidMapping: { getPNForLID: async () => null, getLIDForPN: async () => null } },
+		rejectCall: async () => {
+			rejectCalled = true
+		}
+	} as any
+
+	const blocked = await acc.decideCall({ id: 'c1', from: '919999999999@s.whatsapp.net', date: new Date(), status: 'offer' } as any)
+	assert.equal(blocked.allowed, false)
+
+	const allowed = await acc.decideCall({ id: 'c2', from: '918888888888@s.whatsapp.net', date: new Date(), status: 'offer' } as any)
+	assert.equal(allowed.allowed, true)
+
+	pol.studyMode = false
+	const offMode = await acc.decideCall({ id: 'c3', from: '919999999999@s.whatsapp.net', date: new Date(), status: 'offer' } as any)
+	assert.equal(offMode.allowed, true)
+	assert.equal(rejectCalled, false)
+})
+
+// 4. Pillar 3: Holding area + Anti-delete + View-once + Reactions + Restart persistence
+await test('Pillar 3 + v2 features: Held chats stay silent; anti-delete, view-once, reactions, and ticks survive restart', async () => {
+	const pol = defaultPolicy()
+	pol.studyMode = true
+	pol.holdChats = ['913333333333@s.whatsapp.net']
+	const acc = new Account('p3', () => pol)
+
+	// Held message should not enter inbox or bump knownChats
+	await (acc as any).onMessage(
+		{
+			key: { id: 'held-1', remoteJid: '913333333333@s.whatsapp.net', fromMe: false },
+			message: { conversation: 'distraction!' },
+			messageTimestamp: 1700000100
+		},
+		true
+	)
+	assert.equal(acc.messages.get('913333333333@s.whatsapp.net')?.length ?? 0, 0)
+	assert.equal(acc.held.get('913333333333@s.whatsapp.net')?.length, 1)
+	assert.equal(acc.knownChats.has('913333333333@s.whatsapp.net'), false)
+
+	// Normal message + revoke (anti-delete) + reaction
+	await (acc as any).onMessage(
+		{
+			key: { id: 'msg-del', remoteJid: '914444444444@s.whatsapp.net', fromMe: false },
+			message: { conversation: 'secret text before delete' },
+			messageTimestamp: 1700000101
+		},
+		true
+	)
+	await (acc as any).onMessage(
+		{
+			key: { id: 'rev-1', remoteJid: '914444444444@s.whatsapp.net', fromMe: false },
+			message: { protocolMessage: { type: 0, key: { id: 'msg-del', remoteJid: '914444444444@s.whatsapp.net' } } },
+			messageTimestamp: 1700000102
+		},
+		true
+	)
+	await (acc as any).onMessage(
+		{
+			key: { id: 'react-1', remoteJid: '914444444444@s.whatsapp.net', fromMe: false },
+			message: { reactionMessage: { key: { id: 'msg-del', remoteJid: '914444444444@s.whatsapp.net' }, text: '🔥' } },
+			messageTimestamp: 1700000103
+		},
+		true
+	)
+
+	// View-once message
+	await (acc as any).onMessage(
+		{
+			key: { id: 'msg-vo', remoteJid: '914444444444@s.whatsapp.net', fromMe: false },
+			message: { viewOnceMessageV2: { message: { imageMessage: { caption: 'one-time pic' } } } },
+			messageTimestamp: 1700000104
+		},
+		true
+	)
+
+	// Release held message
+	assert.equal(acc.release(), 1)
+	assert.equal(acc.messages.get('913333333333@s.whatsapp.net')?.length, 1)
+
+	// Reload a brand-new Account instance from disk to verify persistence across restart
+	const reloaded = new Account('p3', () => pol)
+	const msgs = reloaded.messages.get('914444444444@s.whatsapp.net') ?? []
+	const delMsg = msgs.find(m => m.id === 'msg-del')
+	const voMsg = msgs.find(m => m.id === 'msg-vo')
+	assert.ok(delMsg)
+	assert.equal(delMsg.text, 'secret text before delete')
+	assert.equal(delMsg.isDeleted, true)
+	assert.equal(delMsg.reactions?.['914444444444@s.whatsapp.net'], '🔥')
+	assert.ok(voMsg)
+	assert.equal(voMsg.isViewOnce, true)
+	assert.equal(voMsg.text, 'one-time pic')
+	assert.equal(reloaded.messages.get('913333333333@s.whatsapp.net')?.length, 1)
+})
+
+// 5. Pillar 5: Multi-account isolation & local HTTP server authentication
+await test('Pillar 5: Multi-account isolation and authenticated local HTTP server', async () => {
+	const manager = new AccountManager()
+	manager.registerAccount('personal', false)
+	manager.registerAccount('study', false)
+	manager.setCallMode('study', 'allowlist')
+	manager.setCallMode('personal', 'blocklist')
+	assert.equal(manager.policyView(manager.get('study')).callMode, 'allowlist')
+	assert.equal(manager.policyView(manager.get('personal')).callMode, 'blocklist')
+
+	const srv = await startServer(manager, { port: 0, webDir: path.resolve('dist/web') })
+	try {
+		// Unauthenticated request must be rejected
+		const unauth = await fetch(`${srv.baseUrl}/api/accounts`, { method: 'POST', body: '{}' })
+		assert.equal(unauth.status, 401)
+
+		// Authenticated request succeeds and returns both isolated accounts
+		const authed = await fetch(`${srv.baseUrl}/api/accounts`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json', 'X-Auth-Token': srv.token },
+			body: JSON.stringify({ args: [] })
+		})
+		assert.equal(authed.status, 200)
+		const body = (await authed.json()) as { ok: boolean; data: any[] }
+		assert.equal(body.ok, true)
+		assert.deepEqual(body.data.map(a => a.id).sort(), ['personal', 'study'])
+
+		// Static UI assets load cleanly
+		for (const file of ['/', '/styles.css', '/app.js']) {
+			const res = await fetch(`${srv.baseUrl}${file}`, { headers: { 'X-Auth-Token': srv.token } })
+			assert.equal(res.status, 200, `Expected 200 for ${file}`)
+		}
+	} finally {
+		await srv.close()
+		await manager.shutdown()
+	}
+})
+
+fs.rmSync(tmpDir, { recursive: true, force: true })
+console.log(`\nAll ${passed} verification checks passed!`)

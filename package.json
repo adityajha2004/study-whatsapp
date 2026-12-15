@@ -1,13 +1,15 @@
 {
   "name": "study-whatsapp",
-  "version": "1.0.0",
-  "description": "Study-mode WhatsApp client (Stage 1 prototype)",
+  "version": "2.0.0",
+  "description": "Study-mode WhatsApp client for Browser & Desktop (Electron)",
   "scripts": {
     "start": "tsx src/cli.ts",
     "cli": "tsx src/cli.ts",
     "build": "node scripts/build.mjs",
+    "web": "node scripts/build.mjs && node dist/web-entry.js",
     "app": "node scripts/build.mjs && electron .",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "verify": "node scripts/build.mjs && tsx scripts/verify.ts"
   },
   "type": "module",
   "dependencies": {

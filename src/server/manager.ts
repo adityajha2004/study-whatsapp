@@ -1,0 +1,500 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { EventEmitter } from 'node:events'
+import QRCode from 'qrcode'
+import { isJidGroup } from 'baileys'
+import { Account, type CallAttempt, type StoredMessage } from '../account.js'
+import { DATA_DIR, defaultPolicy, loadPolicy, savePolicy, toJid, type AccountPolicy, type CallMode } from '../policy.js'
+import type {
+	AccountView,
+	CallView,
+	ChatView,
+	ContactView,
+	GroupView,
+	IncomingCallEvent,
+	MessageView,
+	PolicyList,
+	PolicyView,
+	ReceiptView,
+	StudySummary
+} from '../shared/api.js'
+
+export interface ManagerHooks {
+	onNotify?: (title: string, body: string, onClick?: () => void, urgent?: boolean) => void
+	isFocused?: () => boolean
+}
+
+export class AccountManager extends EventEmitter {
+	readonly policy = loadPolicy()
+	readonly accounts = new Map<string, Account>()
+	active: { acc: string; chat: string } | null = null
+	private readonly studySession = new Map<string, { since: number; blocked: number }>()
+	private readonly lastQr = new Map<string, string>()
+	private clientFocused = true
+
+	constructor(private hooks: ManagerHooks = {}) {
+		super()
+	}
+
+	policyFor(id: string): AccountPolicy {
+		return (this.policy.accounts[id] ??= defaultPolicy())
+	}
+
+	get(id: string): Account {
+		const a = this.accounts.get(id)
+		if (!a) throw new Error(`No account "${id}"`)
+		return a
+	}
+
+	private push(event: string, payload: unknown) {
+		this.emit('ui-event', { event, payload })
+	}
+
+	private refresh(acc: string, chat?: string) {
+		this.push('refresh', { acc, chat })
+	}
+
+	private toast(acc: string, text: string, level: 'info' | 'warn' = 'info') {
+		this.push('toast', { acc, text, level })
+	}
+
+	/** Load previously saved accounts and stagger connections to minimize ban risk. */
+	bootSavedAccounts() {
+		const accDir = path.join(DATA_DIR, 'accounts')
+		if (!fs.existsSync(accDir)) return
+		const ids = fs
+			.readdirSync(accDir)
+			.filter(id => fs.statSync(path.join(accDir, id)).isDirectory())
+		ids.forEach((id, idx) => {
+			const linked = fs.existsSync(path.join(accDir, id, 'auth', 'creds.json'))
+			const acc = this.registerAccount(id, false)
+			if (linked && this.policyFor(id).keepOnline) {
+				setTimeout(() => {
+					acc.connect().catch(e => this.toast(id, `failed to start: ${e}`, 'warn'))
+				}, idx * 1500)
+			}
+		})
+	}
+
+	registerAccount(id: string, connect = true): Account {
+		if (this.accounts.has(id)) return this.accounts.get(id)!
+		this.policyFor(id)
+		savePolicy(this.policy)
+		const acc = new Account(id, () => this.policyFor(id))
+		if (acc.policy.studyMode) this.studySession.set(id, { since: Date.now(), blocked: 0 })
+
+		acc.on('state', (s: string) => {
+			this.refresh(id)
+			if (s === 'open' || s === 'closed' || s === 'logged-out') {
+				this.lastQr.delete(id)
+				this.push('qr', { acc: id, dataUrl: null })
+			}
+		})
+		acc.on('status', (s: string) => {
+			if (s.startsWith('scan this QR')) return
+			this.toast(id, s, /unlinked|expired|failed/.test(s) ? 'warn' : 'info')
+		})
+		acc.on('qr', async (qr: string) => {
+			const dataUrl = await QRCode.toDataURL(qr, { margin: 2, width: 264, color: { dark: '#111b21', light: '#ffffff' } })
+			this.lastQr.set(id, dataUrl)
+			this.push('qr', { acc: id, dataUrl })
+		})
+		acc.on('contacts-updated', () => this.refresh(id))
+		acc.on('groups-updated', () => this.refresh(id))
+		acc.on('history', (h: { chats: number; contacts: number; groups: number; messages: number }) => {
+			const msgPart = h.messages ? ` and ${h.messages} messages` : ''
+			this.toast(id, `Synced ${h.contacts} contacts and ${h.groups} groups${msgPart}.`)
+		})
+		acc.on('chat-updated', (chat: string) => this.refresh(id, chat || undefined))
+
+		acc.on('message', (m: StoredMessage) => {
+			const focused = this.hooks.isFocused ? this.hooks.isFocused() : this.clientFocused
+			const looking = this.active?.acc === id && this.active.chat === m.chat && focused
+			if (looking) {
+				void acc.markRead(m.chat)
+				return
+			}
+			const chatName = acc.displayName(m.chat)
+			const who = isJidGroup(m.chat) ? `${m.pushName ?? acc.displayName(m.sender)} @ ${chatName}` : chatName
+			const preview = m.isViewOnce ? `[One-time] ${m.text}` : m.text
+			this.hooks.onNotify?.(`${who} · ${id}`, preview.slice(0, 140), () => this.push('open-chat', { acc: id, chat: m.chat }))
+		})
+		acc.on('held', () => this.refresh(id))
+		acc.on('call', (a: CallAttempt) => {
+			const name = acc.displayName(a.from)
+			const callEvt: IncomingCallEvent = {
+				acc: id,
+				callId: a.callId,
+				from: a.from,
+				name,
+				isVideo: a.isVideo,
+				isGroup: a.isGroup,
+				reason: a.reason
+			}
+			this.push('incoming-call', callEvt)
+			this.hooks.onNotify?.(
+				`Incoming ${a.isVideo ? 'Video' : 'Voice'} Call · ${id}`,
+				`${name} is calling. Answer on your phone or WhatsApp Desktop.`,
+				undefined,
+				true
+			)
+		})
+		acc.on('blocked-call', () => {
+			const s = this.studySession.get(id)
+			if (s) s.blocked++
+			this.refresh(id)
+		})
+		acc.on('self-read', (chat: string) =>
+			this.toast(id, `Your phone or another device sent a read receipt in ${acc.displayName(chat)}.`, 'warn')
+		)
+
+		this.accounts.set(id, acc)
+		if (connect) acc.connect().catch(e => this.toast(id, `failed to start: ${e}`, 'warn'))
+		return acc
+	}
+
+	async shutdown() {
+		for (const a of this.accounts.values()) {
+			await a.disconnect()
+		}
+	}
+
+	getCurrentQr(id: string): string | null {
+		return this.lastQr.get(id) ?? null
+	}
+
+	// ---------- views ----------
+
+	accountView(a: Account): AccountView {
+		let unread = 0
+		for (const msgs of a.messages.values()) unread += msgs.filter(m => !m.readLocally).length
+		return {
+			id: a.id,
+			state: a.state,
+			me: a.sock?.user?.id?.split(':')[0].split('@')[0],
+			studyMode: a.policy.studyMode,
+			heldCount: [...a.held.values()].reduce((n, m) => n + m.length, 0),
+			blockedCallsSinceStudy: this.studySession.get(a.id)?.blocked ?? 0,
+			unread,
+			contactCount: a.contacts.size,
+			groupCount: a.groups.size
+		}
+	}
+
+	private async inList(a: Account, list: string[], jid: string) {
+		if (isJidGroup(jid)) return list.includes(a.canonicalJid(jid))
+		const ids = await a.identities(jid)
+		return list.some(j => ids.has(j))
+	}
+
+	async chatView(a: Account, rawJid: string): Promise<ChatView> {
+		const jid = a.canonicalJid(rawJid)
+		const msgs = a.messages.get(jid) ?? []
+		const held = a.held.get(jid) ?? []
+		const last = msgs[msgs.length - 1]
+		const meta = a.knownChats.get(jid)
+		const group = a.groups.get(jid)
+		const isGroup = !!isJidGroup(jid)
+		let lastText = ''
+		if (!msgs.length && held.length) {
+			lastText = `${held.length} held message(s)`
+		} else if (last) {
+			const prefix = last.isDeleted ? '[Deleted] ' : last.isViewOnce ? '[One-time] ' : ''
+			lastText = `${prefix}${last.text}`
+		} else if (isGroup) {
+			lastText = group?.participantCount ? `Group · ${group.participantCount} participants` : 'Group'
+		}
+		const [receipts, callsAllowed, callsBlocked, hold] = await Promise.all([
+			this.inList(a, a.policy.receiptAllowlist, jid),
+			this.inList(a, a.policy.calls.allowlist, jid),
+			this.inList(a, a.policy.calls.blocklist, jid),
+			this.inList(a, a.policy.holdChats, jid)
+		])
+		return {
+			jid,
+			name: a.displayName(jid),
+			phone: isGroup ? undefined : a.phoneOf(jid),
+			isGroup,
+			participantCount: group?.participantCount,
+			lastText,
+			lastTs: last?.ts ?? meta?.lastTs ?? 0,
+			unread: msgs.filter(m => !m.readLocally).length,
+			held: held.length,
+			receipts,
+			callsAllowed,
+			callsBlocked,
+			hold
+		}
+	}
+
+	async chatViews(a: Account): Promise<ChatView[]> {
+		const jids = new Set<string>([
+			...a.messages.keys(),
+			...a.held.keys(),
+			...a.knownChats.keys(),
+			...a.groups.keys()
+		])
+		const list = await Promise.all([...jids].filter(j => !a.isMe(j)).map(jid => this.chatView(a, jid)))
+		return list.sort((x, y) => y.lastTs - x.lastTs || x.name.localeCompare(y.name))
+	}
+
+	contactViews(a: Account): ContactView[] {
+		return [...a.contacts.values()]
+			.filter(c => !a.isMe(c.jid))
+			.map(c => ({
+				jid: c.jid,
+				name: c.name || c.notify || (c.phone ? `+${c.phone}` : c.jid.split('@')[0]),
+				phone: c.phone,
+				notify: c.name && c.notify && c.notify !== c.name ? c.notify : undefined,
+				saved: !!c.name,
+				hasChatHistory: !!(c.hasChatHistory || a.knownChats.has(c.jid) || a.messages.has(c.jid))
+			}))
+			.sort((x, y) => Number(y.hasChatHistory) - Number(x.hasChatHistory) || Number(y.saved) - Number(x.saved) || x.name.localeCompare(y.name))
+	}
+
+	groupViews(a: Account): GroupView[] {
+		return [...a.groups.values()]
+			.map(g => {
+				const msgs = a.messages.get(g.jid) ?? []
+				const lastTs = msgs[msgs.length - 1]?.ts ?? a.knownChats.get(g.jid)?.lastTs ?? 0
+				return {
+					jid: g.jid,
+					name: g.subject || a.displayName(g.jid),
+					participantCount: g.participantCount,
+					lastTs,
+					unread: msgs.filter(m => !m.readLocally).length
+				}
+			})
+			.sort((x, y) => y.lastTs - x.lastTs || x.name.localeCompare(y.name))
+	}
+
+	messageView(a: Account, m: StoredMessage): MessageView {
+		const reactionCounts = new Map<string, number>()
+		if (m.reactions) {
+			for (const emoji of Object.values(m.reactions)) {
+				if (!emoji) continue
+				reactionCounts.set(emoji, (reactionCounts.get(emoji) ?? 0) + 1)
+			}
+		}
+		return {
+			id: m.id,
+			fromMe: m.fromMe,
+			sender: m.sender,
+			senderName: m.fromMe ? 'You' : (m.pushName ?? a.displayName(m.sender)),
+			text: m.text,
+			ts: m.ts,
+			readLocally: m.readLocally,
+			status: m.status,
+			...(m.media
+				? {
+						media: {
+							kind: m.media.kind,
+							url: `/api/media/${encodeURIComponent(a.id)}/${encodeURIComponent(m.media.fileName)}`,
+							mimetype: m.media.mimetype,
+							originalName: m.media.originalName,
+							size: m.media.size,
+							ptt: m.media.ptt
+						}
+					}
+				: {}),
+			...(m.isViewOnce ? { isViewOnce: true } : {}),
+			...(m.isDeleted ? { isDeleted: true, deletedAt: m.deletedAt } : {}),
+			...(reactionCounts.size
+				? { reactions: [...reactionCounts.entries()].map(([emoji, count]) => ({ emoji, count })) }
+				: {})
+		}
+	}
+
+	policyView(a: Account): PolicyView {
+		const named = (list: string[]) => {
+			// Deduplicate by canonical JID so two contacts with identical names don't collide.
+			const seen = new Map<string, { jid: string; name: string }>()
+			for (const jid of list) {
+				const canon = a.canonicalJid(jid)
+				if (!seen.has(canon)) seen.set(canon, { jid: canon, name: a.displayName(canon) })
+			}
+			return [...seen.values()]
+		}
+		const p = a.policy
+		return {
+			studyMode: p.studyMode,
+			callMode: p.calls.mode,
+			allowUnknown: p.calls.allowUnknown,
+			syncHistoryMessages: p.syncHistoryMessages,
+			receiptAllowlist: named(p.receiptAllowlist),
+			callAllowlist: named(p.calls.allowlist),
+			callBlocklist: named(p.calls.blocklist),
+			holdChats: named(p.holdChats)
+		}
+	}
+
+	// ---------- actions ----------
+
+	listAccounts(): AccountView[] {
+		return [...this.accounts.values()].map(a => this.accountView(a))
+	}
+
+	async addAccount(id: string) {
+		if (!/^[\w-]{1,32}$/.test(id)) throw new Error('Use letters, digits, - or _ for the account name.')
+		const existing = this.accounts.get(id)
+		if (existing) {
+			if (existing.state === 'closed' || existing.state === 'logged-out') await existing.connect(true)
+			return
+		}
+		this.registerAccount(id, true)
+	}
+
+	async relink(id: string) {
+		await this.get(id).connect(true)
+	}
+
+	async logout(id: string) {
+		const a = this.get(id)
+		await a.sock?.logout().catch(() => {})
+		await a.disconnect()
+		this.refresh(id)
+	}
+
+	async forget(id: string) {
+		const a = this.accounts.get(id)
+		if (a?.isLinked) throw new Error(`"${id}" is still linked. Unlink it first.`)
+		await a?.disconnect()
+		this.accounts.delete(id)
+		delete this.policy.accounts[id]
+		savePolicy(this.policy)
+		fs.rmSync(path.join(DATA_DIR, 'accounts', id), { recursive: true, force: true })
+		this.refresh(id)
+	}
+
+	getMessages(acc: string, chat: string): MessageView[] {
+		const a = this.get(acc)
+		const canon = a.canonicalJid(chat)
+		return (a.messages.get(canon) ?? []).slice(-400).map(m => this.messageView(a, m))
+	}
+
+	async setFocus(focused: boolean) {
+		this.clientFocused = !!focused
+		if (this.clientFocused && this.active) {
+			await this.accounts.get(this.active.acc)?.markRead(this.active.chat)
+		}
+	}
+
+	async openChat(acc: string, chat: string | null): Promise<{ receiptSent: boolean } | null> {
+		this.active = chat ? { acc, chat: this.get(acc).canonicalJid(chat) } : null
+		if (!chat) return null
+		const r = await this.get(acc).markRead(chat)
+		return { receiptSent: r.receiptSent }
+	}
+
+	async send(acc: string, chat: string, text: string) {
+		const a = this.get(acc)
+		if (!a.sock || a.state !== 'open') throw new Error(`${acc} is not connected.`)
+		if (!text.trim()) return
+		await a.sock.sendMessage(a.canonicalJid(chat), { text })
+	}
+
+	resolveChat(_acc: string, input: string): string {
+		return toJid(input)
+	}
+
+	async setListed(acc: string, list: PolicyList, chat: string, on: boolean) {
+		const a = this.get(acc)
+		const target =
+			list === 'receipt'
+				? a.policy.receiptAllowlist
+				: list === 'call-allow'
+					? a.policy.calls.allowlist
+					: list === 'call-block'
+						? a.policy.calls.blocklist
+						: a.policy.holdChats
+		const ids = isJidGroup(chat) ? new Set([a.canonicalJid(chat)]) : await a.identities(chat)
+		for (const j of ids) {
+			const i = target.indexOf(j)
+			if (on && i < 0) target.push(j)
+			if (!on && i >= 0) target.splice(i, 1)
+		}
+		savePolicy(this.policy)
+		this.refresh(acc, a.canonicalJid(chat))
+	}
+
+	setCallMode(acc: string, mode: CallMode) {
+		const valid: CallMode = mode === 'allowlist' || mode === 'blocklist' ? mode : 'everyone'
+		this.get(acc).policy.calls.mode = valid
+		savePolicy(this.policy)
+		this.refresh(acc)
+	}
+
+	setAllowUnknown(acc: string, on: boolean) {
+		this.get(acc).policy.calls.allowUnknown = !!on
+		savePolicy(this.policy)
+		this.refresh(acc)
+	}
+
+	setSyncHistory(acc: string, on: boolean) {
+		this.get(acc).policy.syncHistoryMessages = !!on
+		savePolicy(this.policy)
+		this.refresh(acc)
+	}
+
+	setStudy(acc: string, on: boolean): StudySummary | null {
+		const a = this.get(acc)
+		a.policy.studyMode = !!on
+		savePolicy(this.policy)
+		let summary: StudySummary | null = null
+		if (on) {
+			this.studySession.set(acc, { since: Date.now(), blocked: 0 })
+		} else {
+			const s = this.studySession.get(acc)
+			summary = {
+				released: a.release(),
+				blockedCalls: s?.blocked ?? 0,
+				minutes: s ? Math.round((Date.now() - s.since) / 60000) : 0
+			}
+			this.studySession.delete(acc)
+		}
+		this.refresh(acc)
+		return summary
+	}
+
+	getCalls(acc: string): CallView[] {
+		const a = this.get(acc)
+		return a.log
+			.read('calls')
+			.filter(c => c.status === 'offer')
+			.slice(-200)
+			.reverse()
+			.map(c => ({
+				callId: c.callId ?? '',
+				date: c.date,
+				from: c.from,
+				name: a.displayName(c.from),
+				isVideo: !!c.isVideo,
+				isGroup: !!c.isGroup,
+				allowed: !!c.allowed,
+				reason: c.reason ?? ''
+			}))
+	}
+
+	getReceipts(acc: string): ReceiptView[] {
+		const a = this.get(acc)
+		const text = (chat: string, id: string) => a.messages.get(a.canonicalJid(chat))?.find(m => m.id === id)?.text
+		return a.log
+			.read('receipts')
+			.slice(-200)
+			.reverse()
+			.map(r => ({
+				at: r.at,
+				chat: r.chat,
+				name: a.displayName(r.user ?? r.chat),
+				status: r.status,
+				messageId: r.messageId,
+				text: text(r.chat, r.messageId)
+			}))
+	}
+
+	release(acc: string, chat?: string): number {
+		const n = this.get(acc).release(chat)
+		this.refresh(acc)
+		return n
+	}
+}

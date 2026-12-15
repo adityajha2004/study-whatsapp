@@ -1,0 +1,123 @@
+/** Shapes shared between the backend server and the web/Electron frontend (type-only). */
+
+export type AccountState = 'connecting' | 'qr' | 'open' | 'closed' | 'logged-out'
+export type CallMode = 'everyone' | 'blocklist' | 'allowlist'
+export type PolicyList = 'receipt' | 'call-allow' | 'call-block' | 'hold'
+
+export interface AccountView {
+	id: string
+	state: AccountState
+	me?: string
+	studyMode: boolean
+	heldCount: number
+	blockedCallsSinceStudy: number
+	unread: number
+	contactCount: number
+	groupCount: number
+}
+
+export interface ChatView {
+	jid: string
+	name: string
+	phone?: string
+	isGroup: boolean
+	participantCount?: number
+	lastText: string
+	lastTs: number
+	unread: number
+	held: number
+	receipts: boolean
+	callsAllowed: boolean
+	callsBlocked: boolean
+	hold: boolean
+}
+
+export interface ContactView {
+	jid: string
+	name: string
+	phone?: string
+	/** Name the person set for themselves, when different from the saved name. */
+	notify?: string
+	saved: boolean
+	hasChatHistory: boolean
+}
+
+export interface GroupView {
+	jid: string
+	name: string
+	participantCount: number
+	lastTs: number
+	unread: number
+}
+
+export interface MediaView {
+	kind: 'image' | 'video' | 'audio' | 'sticker' | 'document'
+	url: string
+	mimetype: string
+	originalName?: string
+	size?: number
+	ptt?: boolean
+}
+
+export interface MessageView {
+	id: string
+	fromMe: boolean
+	sender: string
+	senderName: string
+	text: string
+	ts: number
+	readLocally: boolean
+	status?: 'sent' | 'delivered' | 'read' | 'played'
+	media?: MediaView
+	isViewOnce?: boolean
+	isDeleted?: boolean
+	deletedAt?: number
+	reactions?: { emoji: string; count: number }[]
+}
+
+export interface CallView {
+	callId: string
+	date: string
+	from: string
+	name: string
+	isVideo: boolean
+	isGroup: boolean
+	allowed: boolean
+	reason: string
+}
+
+export interface ReceiptView {
+	at: string
+	chat: string
+	name: string
+	status: string
+	messageId: string
+	text?: string
+}
+
+export interface PolicyView {
+	studyMode: boolean
+	callMode: CallMode
+	allowUnknown: boolean
+	syncHistoryMessages: boolean
+	receiptAllowlist: { jid: string; name: string }[]
+	callAllowlist: { jid: string; name: string }[]
+	callBlocklist: { jid: string; name: string }[]
+	holdChats: { jid: string; name: string }[]
+}
+
+export interface StudySummary {
+	released: number
+	blockedCalls: number
+	minutes: number
+}
+
+export interface IncomingCallEvent {
+	acc: string
+	callId: string
+	from: string
+	name: string
+	isVideo: boolean
+	isGroup: boolean
+	reason: string
+}

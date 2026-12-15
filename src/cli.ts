@@ -197,10 +197,16 @@ async function run(line: string) {
 			return
 		}
 		case 'call-mode':
-			if (args[0] !== 'everyone' && args[0] !== 'allowlist') throw new Error('Usage: call-mode everyone|allowlist')
+			if (args[0] !== 'everyone' && args[0] !== 'allowlist' && args[0] !== 'blocklist')
+				throw new Error('Usage: call-mode everyone|blocklist|allowlist')
 			need().policy.calls.mode = args[0]
 			policyChanged()
 			return console.log(`Calls: ${args[0]}`)
+		case 'call-block':
+		case 'call-unblock': {
+			const acc = need()
+			return console.log(`Call blocklist: ${await editList(acc, acc.policy.calls.blocklist, args[0], cmd === 'call-block')}`)
+		}
 		case 'call-allow':
 		case 'call-deny': {
 			const acc = need()

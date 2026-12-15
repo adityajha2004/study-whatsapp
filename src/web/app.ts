@@ -1,0 +1,1133 @@
+import type {
+	AccountView,
+	CallMode,
+	CallView,
+	ChatView,
+	ContactView,
+	GroupView,
+	IncomingCallEvent,
+	MessageView,
+	PolicyList,
+	PolicyView,
+	ReceiptView,
+	StudySummary
+} from '../shared/api.js'
+
+// ---------- HTTP + SSE transport (works identically in Browser and Electron) ----------
+
+async function call<T>(method: string, ...args: unknown[]): Promise<T> {
+	const res = await fetch(`/api/${method}`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ args })
+	})
+	const json = (await res.json()) as { ok: boolean; data?: T; error?: string }
+	if (!res.ok || !json.ok) throw new Error(json.error || `Request failed (${res.status})`)
+	return json.data as T
+}
+
+const api = {
+	accounts: () => call<AccountView[]>('accounts'),
+	addAccount: (id: string) => call<void>('addAccount', id),
+	relink: (id: string) => call<void>('relink', id),
+	logout: (id: string) => call<void>('logout', id),
+	forget: (id: string) => call<void>('forget', id),
+	currentQr: (id: string) => call<string | null>('currentQr', id),
+	chats: (acc: string) => call<ChatView[]>('chats', acc),
+	chat: (acc: string, jid: string) => call<ChatView>('chat', acc, jid),
+	contacts: (acc: string) => call<ContactView[]>('contacts', acc),
+	groups: (acc: string) => call<GroupView[]>('groups', acc),
+	syncContacts: (acc: string) => call<{ before: number; after: number }>('syncContacts', acc),
+	syncGroups: (acc: string) => call<{ before: number; after: number }>('syncGroups', acc),
+	messages: (acc: string, chat: string) => call<MessageView[]>('messages', acc, chat),
+	setFocus: (focused: boolean) => call<void>('setFocus', focused),
+	openChat: (acc: string, chat: string | null) => call<{ receiptSent: boolean } | null>('openChat', acc, chat),
+	send: (acc: string, chat: string, text: string) => call<void>('send', acc, chat, text),
+	resolveChat: (acc: string, input: string) => call<string>('resolveChat', acc, input),
+	policy: (acc: string) => call<PolicyView>('policy', acc),
+	setListed: (acc: string, list: PolicyList, chat: string, on: boolean) => call<void>('setListed', acc, list, chat, on),
+	setCallMode: (acc: string, mode: CallMode) => call<void>('setCallMode', acc, mode),
+	setAllowUnknown: (acc: string, on: boolean) => call<void>('setAllowUnknown', acc, on),
+	setSyncHistory: (acc: string, on: boolean) => call<void>('setSyncHistory', acc, on),
+	setStudy: (acc: string, on: boolean) => call<StudySummary | null>('setStudy', acc, on),
+	calls: (acc: string) => call<CallView[]>('calls', acc),
+	receipts: (acc: string) => call<ReceiptView[]>('receipts', acc),
+	release: (acc: string, chat?: string) => call<number>('release', acc, chat)
+}
+
+// ---------- safe text-only DOM helper ----------
+
+type Child = Node | string | number | null | undefined | false
+function h<K extends keyof HTMLElementTagNameMap>(
+	tag: K,
+	props: Record<string, any> = {},
+	...children: (Child | Child[])[]
+): HTMLElementTagNameMap[K] {
+	const el = document.createElement(tag)
+	for (const [k, v] of Object.entries(props)) {
+		if (v == null || v === false) continue
+		if (k.startsWith('on')) el.addEventListener(k.slice(2).toLowerCase(), v)
+		else if (k === 'class') el.className = v
+		else if (k in el && k !== 'list') (el as any)[k] = v
+		else el.setAttribute(k, String(v))
+	}
+	for (const c of children.flat()) {
+		if (c == null || c === false) continue
+		el.append(c instanceof Node ? c : String(c))
+	}
+	return el
+}
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
+
+// ---------- state ----------
+
+let accounts: AccountView[] = []
+let current: string | null = localStorage.getItem('account')
+let openChat: string | null = null
+let chats: ChatView[] = []
+let contacts: ContactView[] = []
+let groups: GroupView[] = []
+let tab: 'all' | 'unread' | 'contacts' | 'groups' = 'all'
+let filter = ''
+let syncing = false
+let panel: null | 'calls' | 'receipts' | 'held' | 'settings' = null
+let qrFor: string | null = null
+let callModeCache: CallMode = 'blocklist'
+const drafts = new Map<string, string>()
+
+const QUICK_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏', '🔥', '✅', '📚', '🎉', '👌', '🤝']
+const AVATAR_COLORS = ['#00a884', '#25d366', '#34b7f1', '#6b7cff', '#d65db1', '#ff8066', '#e69f00', '#008069']
+
+const cur = () => accounts.find(a => a.id === current)
+const draftKey = () => (current && openChat ? `${current}|${openChat}` : '')
+
+function avatarColor(seed: string): string {
+	let hash = 0
+	for (let i = 0; i < seed.length; i++) hash = (hash * 31 + seed.charCodeAt(i)) | 0
+	return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length]
+}
+
+const initials = (s: string) =>
+	[...s.replace(/[^\p{L}\p{N} ]/gu, '').trim()].slice(0, 2).join('').toUpperCase() || s.slice(0, 2).toUpperCase()
+
+function fmtTime(ts: number) {
+	if (!ts) return ''
+	const d = new Date(ts * 1000)
+	const today = new Date()
+	return d.toDateString() === today.toDateString()
+		? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+		: d.toLocaleDateString([], { day: 'numeric', month: 'short' })
+}
+
+function fmtSize(bytes?: number) {
+	if (!bytes) return ''
+	if (bytes < 1024) return `${bytes} B`
+	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+	return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+async function guard<T>(p: Promise<T>): Promise<T | undefined> {
+	try {
+		return await p
+	} catch (e) {
+		toast(String((e as Error).message ?? e), 'warn')
+	}
+}
+
+function toast(text: string, level: 'info' | 'warn' = 'info') {
+	const t = h('div', { class: `toast ${level}` }, text)
+	$('toasts').append(t)
+	setTimeout(() => t.remove(), level === 'warn' ? 9000 : 4500)
+}
+
+function modal(content: (close: () => void) => Node[], extraClass = '') {
+	const root = $('modal-root')
+	const close = () => {
+		root.innerHTML = ''
+	}
+	root.innerHTML = ''
+	const bg = h(
+		'div',
+		{ class: 'modal-bg', onclick: (e: Event) => e.target === bg && close() },
+		h('div', { class: `modal${extraClass ? ` ${extraClass}` : ''}` }, content(close))
+	)
+	root.append(bg)
+	return close
+}
+
+// ---------- theme ----------
+
+function applyTheme(theme: 'dark' | 'light') {
+	document.documentElement.dataset.theme = theme
+	localStorage.setItem('swa_theme', theme)
+}
+applyTheme((localStorage.getItem('swa_theme') as 'dark' | 'light') || 'dark')
+
+// ---------- gentle Web Audio chime for allowed incoming calls ----------
+
+function playCallChime() {
+	try {
+		const ctx = new AudioContext()
+		const notes = [523.25, 659.25, 783.99]
+		notes.forEach((freq, i) => {
+			const osc = ctx.createOscillator()
+			const gain = ctx.createGain()
+			osc.type = 'sine'
+			osc.frequency.value = freq
+			gain.gain.setValueAtTime(0.08, ctx.currentTime + i * 0.14)
+			gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.14 + 0.25)
+			osc.connect(gain)
+			gain.connect(ctx.destination)
+			osc.start(ctx.currentTime + i * 0.14)
+			osc.stop(ctx.currentTime + i * 0.14 + 0.26)
+		})
+	} catch {}
+}
+
+let callBannerTimer: number | undefined
+function showIncomingCallBanner(evt: IncomingCallEvent) {
+	playCallChime()
+	const el = $('call-banner')
+	el.hidden = false
+	el.replaceChildren(
+		h('span', { style: 'font-size: 22px' }, evt.isVideo ? '📹' : '📞'),
+		h(
+			'div',
+			{},
+			h('div', { class: 'call-banner-title' }, `Incoming ${evt.isVideo ? 'Video' : 'Voice'} Call · ${evt.name}`),
+			h('div', { class: 'call-banner-sub' }, `${evt.acc} — Answer on your phone or official WhatsApp Desktop`)
+		),
+		h('button', { class: 'call-banner-btn', onclick: () => { el.hidden = true } }, 'Dismiss')
+	)
+	clearTimeout(callBannerTimer)
+	callBannerTimer = window.setTimeout(() => {
+		el.hidden = true
+	}, 25_000)
+}
+
+// ---------- rendering: rail ----------
+
+async function loadAccounts() {
+	accounts = await api.accounts()
+	if (!cur()) current = accounts[0]?.id ?? null
+	renderRail()
+}
+
+function renderRail() {
+	const theme = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark'
+	$('rail').replaceChildren(
+		...accounts.map(a =>
+			h(
+				'button',
+				{
+					class: `acct${a.id === current ? ' current' : ''}`,
+					title: `${a.id}${a.me ? ` (+${a.me})` : ''} — ${a.state}`,
+					onclick: () => selectAccount(a.id)
+				},
+				initials(a.id),
+				h('span', { class: `dot ${a.state}` }),
+				a.unread ? h('span', { class: 'badge' }, a.unread > 99 ? '99+' : a.unread) : null
+			)
+		),
+		h('button', { class: 'acct add', title: 'Add WhatsApp account via QR', onclick: addAccountDialog }, '+'),
+		h('div', { class: 'rail-spacer' }),
+		h(
+			'button',
+			{
+				class: 'acct theme-btn',
+				title: theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode',
+				onclick: () => {
+					applyTheme(theme === 'dark' ? 'light' : 'dark')
+					renderRail()
+				}
+			},
+			theme === 'dark' ? '☀️' : '🌙'
+		)
+	)
+}
+
+async function selectAccount(id: string) {
+	if (current !== id) {
+		current = id
+		localStorage.setItem('account', id)
+		openChat = null
+		await api.openChat(id, null)
+	}
+	await renderAll()
+}
+
+const stateText: Record<AccountView['state'], string> = {
+	open: 'Connected',
+	connecting: 'Connecting…',
+	qr: 'Scan QR to link',
+	closed: 'Disconnected',
+	'logged-out': 'Unlinked'
+}
+
+// ---------- rendering: sidebar (search input is persistent, never loses focus) ----------
+
+async function loadSidebarData() {
+	const a = cur()
+	if (!a) {
+		chats = []
+		contacts = []
+		groups = []
+		return
+	}
+	const [c, ct, g, p] = await Promise.all([api.chats(a.id), api.contacts(a.id), api.groups(a.id), api.policy(a.id)])
+	chats = c
+	contacts = ct
+	groups = g
+	callModeCache = p.callMode
+}
+
+function renderSidebarHeader() {
+	const head = $('sidebar-head')
+	const searchWrap = $('sidebar-search-wrap')
+	const a = cur()
+	if (!a) {
+		searchWrap.hidden = true
+		head.replaceChildren()
+		$('sidebar-list').replaceChildren(
+			h(
+				'div',
+				{ class: 'empty' },
+				h('h3', {}, 'No WhatsApp accounts linked'),
+				h('p', {}, 'Add an account with a QR code to sync your contacts and groups.'),
+				h('button', { class: 'btn', onclick: addAccountDialog }, 'Link WhatsApp Account')
+			)
+		)
+		return
+	}
+
+	searchWrap.hidden = false
+	const needsLink = a.state === 'closed' || a.state === 'logged-out'
+
+	head.replaceChildren(
+		h(
+			'div',
+			{ class: 'side-top' },
+			h(
+				'div',
+				{ class: 'side-header-row' },
+				h(
+					'div',
+					{ class: 'side-brand' },
+					h('h2', {}, a.id),
+					h('small', {}, `${a.me ? `+${a.me} · ` : ''}${stateText[a.state]}`)
+				),
+				h(
+					'div',
+					{ class: 'side-actions' },
+					needsLink ? h('button', { class: 'btn', onclick: () => relink(a.id) }, 'Link QR') : null,
+					h(
+						'button',
+						{ class: `icon-btn${a.heldCount ? ' hot' : ''}`, title: `Held messages (${a.heldCount})`, onclick: () => showPanel('held') },
+						'⏸',
+						a.heldCount ? h('span', { class: 'mini-dot' }) : null
+					),
+					h(
+						'button',
+						{ class: `icon-btn${a.blockedCallsSinceStudy ? ' hot' : ''}`, title: `Call log (${a.blockedCallsSinceStudy} blocked)`, onclick: () => showPanel('calls') },
+						'📞',
+						a.blockedCallsSinceStudy ? h('span', { class: 'mini-dot' }) : null
+					),
+					h('button', { class: 'icon-btn', title: 'Read receipts log', onclick: () => showPanel('receipts') }, '✓✓'),
+					h('button', { class: 'icon-btn', title: 'Rules & Settings', onclick: () => showPanel('settings') }, '⚙️')
+				)
+			),
+			h(
+				'div',
+				{ class: `study-bar${a.studyMode ? ' on' : ''}` },
+				h(
+					'div',
+					{},
+					h('b', {}, `Study Mode ${a.studyMode ? 'ON' : 'Off'}`),
+					h('span', {}, a.studyMode ? 'Call rules & held chats active' : 'All calls alert, nothing held')
+				),
+				h('button', { class: `switch${a.studyMode ? ' on' : ''}`, title: 'Toggle Study Mode', onclick: () => toggleStudy(a) })
+			)
+		)
+	)
+
+	const unreadCount = chats.filter(c => c.unread > 0).length
+	const syncBtn =
+		tab === 'contacts'
+			? h('button', { class: 'pill sync-pill', disabled: syncing || a.state !== 'open', onclick: () => doSyncContacts(a.id) }, syncing ? 'Syncing…' : '⟳ Sync')
+			: tab === 'groups'
+				? h('button', { class: 'pill sync-pill', disabled: syncing || a.state !== 'open', onclick: () => doSyncGroups(a.id) }, syncing ? 'Syncing…' : '⟳ Sync')
+				: null
+	$('sidebar-filters').replaceChildren(
+		...[
+			h('button', { class: `pill${tab === 'all' ? ' on' : ''}`, onclick: () => setTab('all') }, 'All'),
+			h('button', { class: `pill${tab === 'unread' ? ' on' : ''}`, onclick: () => setTab('unread') }, unreadCount ? `Unread ${unreadCount}` : 'Unread'),
+			h('button', { class: `pill${tab === 'contacts' ? ' on' : ''}`, onclick: () => setTab('contacts') }, `Contacts ${contacts.length}`),
+			h('button', { class: `pill${tab === 'groups' ? ' on' : ''}`, onclick: () => setTab('groups') }, `Groups ${groups.length}`),
+			syncBtn
+		].filter((n): n is HTMLButtonElement => n !== null)
+	)
+}
+
+function renderSidebarList() {
+	const a = cur()
+	if (!a) return
+	const list = $('sidebar-list')
+	const q = filter.trim().toLowerCase().replace(/^\+/, '')
+	const match = (s: string) => !q || s.toLowerCase().includes(q)
+
+	if (tab === 'contacts') {
+		const shown = contacts.filter(c => match(`${c.name} ${c.notify ?? ''} ${c.phone ?? ''}`))
+		list.replaceChildren(
+			...(shown.length
+				? shown.map(c =>
+						h(
+							'div',
+							{ class: `chat-item${c.jid === openChat ? ' active' : ''}`, onclick: () => selectChat(c.jid) },
+							h('div', { class: 'avatar', style: `background:${avatarColor(c.jid)}` }, initials(c.name)),
+							h(
+								'div',
+								{ class: 'chat-main' },
+								h('div', { class: 'row' }, h('span', { class: 'name' }, c.name), c.hasChatHistory ? h('span', { class: 'tag green' }, 'chatted') : null),
+								h('div', { class: 'preview' }, [c.phone ? `+${c.phone}` : '', c.notify ? ` · ~${c.notify}` : ''].join(''))
+							)
+						)
+					)
+				: [h('div', { class: 'empty' }, q ? 'No matching contact. Enter a full phone number with country code and press Enter.' : 'No contacts synced yet. Click ⟳ Sync.')])
+		)
+		return
+	}
+
+	if (tab === 'groups') {
+		const shown = groups.filter(g => match(g.name))
+		list.replaceChildren(
+			...(shown.length
+				? shown.map(g =>
+						h(
+							'div',
+							{ class: `chat-item${g.jid === openChat ? ' active' : ''}`, onclick: () => selectChat(g.jid) },
+							h('div', { class: 'avatar', style: `background:${avatarColor(g.jid)}` }, '👥'),
+							h(
+								'div',
+								{ class: 'chat-main' },
+								h('div', { class: 'row' }, h('span', { class: 'name' }, g.name), h('span', { class: `time${g.unread ? ' unread' : ''}` }, fmtTime(g.lastTs))),
+								h(
+									'div',
+									{ class: 'row' },
+									h('span', { class: 'preview' }, g.participantCount ? `${g.participantCount} participants` : 'Group chat'),
+									g.unread ? h('span', { class: 'badge' }, g.unread) : null
+								)
+							)
+						)
+					)
+				: [h('div', { class: 'empty' }, q ? 'No matching groups.' : 'No groups synced yet. Click ⟳ Sync to fetch your WhatsApp groups.')])
+		)
+		return
+	}
+
+	const base = tab === 'unread' ? chats.filter(c => c.unread > 0) : chats
+	const shown = base.filter(c => match(`${c.name} ${c.phone ?? ''}`))
+	list.replaceChildren(
+		...(shown.length
+			? shown.map(c =>
+					h(
+						'div',
+						{ class: `chat-item${c.jid === openChat ? ' active' : ''}`, onclick: () => selectChat(c.jid) },
+						h('div', { class: 'avatar', style: `background:${avatarColor(c.jid)}` }, c.isGroup ? '👥' : initials(c.name)),
+						h(
+							'div',
+							{ class: 'chat-main' },
+							h('div', { class: 'row' }, h('span', { class: 'name' }, c.name), h('span', { class: `time${c.unread ? ' unread' : ''}` }, fmtTime(c.lastTs))),
+							h('div', { class: 'row' }, h('span', { class: 'preview' }, c.lastText || (c.phone ? `+${c.phone}` : '')), c.unread ? h('span', { class: 'badge' }, c.unread) : null),
+							c.receipts || c.callsBlocked || c.callsAllowed || c.hold
+								? h(
+										'div',
+										{ class: 'tags' },
+										c.receipts ? h('span', { class: 'tag green' }, 'blue ticks on') : null,
+										!c.isGroup && callModeCache === 'blocklist' && c.callsBlocked ? h('span', { class: 'tag red' }, 'calls blocked') : null,
+										!c.isGroup && callModeCache === 'allowlist' && c.callsAllowed ? h('span', { class: 'tag green' }, 'calls allowed') : null,
+										c.hold ? h('span', { class: 'tag amber' }, c.held ? `held ${c.held}` : 'hold') : null
+									)
+								: null
+						)
+					)
+				)
+			: [
+					h(
+						'div',
+						{ class: 'empty' },
+						q
+							? 'No chat matches. Type a full number with country code (e.g. 9198…) and press Enter to message it.'
+							: tab === 'unread'
+								? 'All caught up — no unread chats.'
+								: 'No chats yet. Link an account or switch to Contacts / Groups.'
+					)
+				])
+	)
+}
+
+function setTab(next: typeof tab) {
+	tab = next
+	renderSidebarHeader()
+	renderSidebarList()
+}
+
+async function doSyncContacts(acc: string) {
+	syncing = true
+	renderSidebarHeader()
+	const r = await guard(api.syncContacts(acc))
+	syncing = false
+	await loadSidebarData()
+	renderSidebarHeader()
+	renderSidebarList()
+	if (r) toast(`Contacts synced: ${r.after} total (${r.after - r.before >= 0 ? '+' : ''}${r.after - r.before}).`)
+}
+
+async function doSyncGroups(acc: string) {
+	syncing = true
+	renderSidebarHeader()
+	const r = await guard(api.syncGroups(acc))
+	syncing = false
+	await loadSidebarData()
+	renderSidebarHeader()
+	renderSidebarList()
+	if (r) toast(`Groups synced: ${r.after} participating group(s).`)
+}
+
+// ---------- rendering: chat (compose input is persistent!) ----------
+
+async function selectChat(jid: string) {
+	if (!current) return
+	const input = $<HTMLTextAreaElement>('compose-input')
+	if (draftKey()) drafts.set(draftKey(), input.value)
+
+	openChat = jid
+	const r = await guard(api.openChat(current, jid))
+
+	input.value = drafts.get(draftKey()) ?? ''
+	autoGrowTextarea(input)
+
+	await loadSidebarData()
+	renderSidebarHeader()
+	renderSidebarList()
+	await renderChat(true)
+	if (r?.receiptSent) toast('Read receipt sent (contact is on your blue-tick allowlist).')
+}
+
+async function renderChat(forceScrollBottom = false) {
+	const emptyEl = $('chat-empty')
+	const activeEl = $('chat-active')
+	const a = cur()
+
+	if (!a || !openChat) {
+		activeEl.hidden = true
+		emptyEl.hidden = false
+		emptyEl.replaceChildren(
+			h(
+				'div',
+				{ class: 'welcome-card' },
+				h('div', { class: 'welcome-icon' }, '💬'),
+				h('h1', {}, 'Study WhatsApp'),
+				h(
+					'p',
+					{},
+					'Read messages privately without sending blue ticks, cache incoming media, preserve deleted & one-time messages, and filter calls during study sessions.'
+				),
+				h(
+					'div',
+					{ class: 'welcome-pills' },
+					h('span', { class: 'welcome-pill' }, 'Browser & Desktop'),
+					h('span', { class: 'welcome-pill' }, 'Anti-Delete & One-Time'),
+					h('span', { class: 'welcome-pill' }, 'Selective Read Receipts'),
+					h('span', { class: 'welcome-pill' }, 'Multi-Account QR')
+				),
+				!a ? h('button', { class: 'btn', onclick: addAccountDialog }, 'Link WhatsApp Account') : null
+			)
+		)
+		return
+	}
+
+	emptyEl.hidden = true
+	activeEl.hidden = false
+
+	const [c, msgs] = await Promise.all([api.chat(a.id, openChat), api.messages(a.id, openChat)])
+	const name = c?.name ?? openChat.split('@')[0]
+	const isGroup = c?.isGroup ?? openChat.endsWith('@g.us')
+
+	const toggle = (list: PolicyList, on: boolean, onText: string, offText: string, tone: '' | 'amber' | 'red' = '') =>
+		h(
+			'button',
+			{ class: `toggle${on ? ' on' : ''}${tone ? ` ${tone}` : ''}`, onclick: () => setListed(list, !on) },
+			on ? onText : offText
+		)
+
+	const subText = isGroup
+		? c.participantCount
+			? `Group · ${c.participantCount} participants`
+			: 'Group'
+		: c.phone
+			? `+${c.phone}`
+			: ''
+
+	const callToggle = isGroup
+		? null
+		: callModeCache === 'blocklist'
+			? toggle('call-block', !!c.callsBlocked, '🔕 Calls: blocked', '📞 Calls: allowed', 'red')
+			: toggle('call-allow', !!c.callsAllowed, '📞 Calls: allowed', '🔕 Calls: blocked in study')
+
+	$('chat-header').replaceChildren(
+		h('div', { class: 'avatar', style: `background:${avatarColor(openChat)}` }, isGroup ? '👥' : initials(name)),
+		h('div', { class: 'who' }, h('div', { class: 'name' }, name), h('small', {}, subText)),
+		h(
+			'div',
+			{ class: 'toggles' },
+			toggle('receipt', !!c.receipts, '✓✓ Ticks: sent', '✓✓ Ticks: hidden'),
+			callToggle,
+			toggle('hold', !!c.hold, '⏸ Held', '⏸ Hold', 'amber')
+		)
+	)
+
+	const notice = $('chat-notice')
+	if (c.held) {
+		notice.hidden = false
+		notice.replaceChildren(
+			h('span', {}, `${c.held} message(s) held in Study Mode.`),
+			h('button', { class: 'btn ghost', onclick: () => release(openChat!) }, 'Release now')
+		)
+	} else {
+		notice.hidden = true
+	}
+
+	// Preserve scroll position unless user is near the bottom or just switched chats.
+	const listEl = $('chat-messages')
+	const nearBottom = forceScrollBottom || listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 90
+	listEl.replaceChildren(...renderMessages(msgs, isGroup))
+	if (nearBottom) listEl.scrollTop = listEl.scrollHeight
+
+	// Update compose metadata without touching textarea value or focus!
+	$('compose-as').replaceChildren('Sending as ', h('b', {}, `${a.id}${a.me ? ` (+${a.me})` : ''}`))
+	const input = $<HTMLTextAreaElement>('compose-input')
+	const sendBtn = $<HTMLButtonElement>('compose-send')
+	input.disabled = a.state !== 'open'
+	sendBtn.disabled = a.state !== 'open'
+	input.placeholder = a.state === 'open' ? 'Type a message' : `${a.id} is not connected`
+}
+
+function renderMedia(m: MessageView): Node | null {
+	const med = m.media
+	if (!med) return null
+	if (med.kind === 'image') {
+		return h('img', {
+			class: 'media-img',
+			src: med.url,
+			alt: m.text || 'Image',
+			loading: 'lazy',
+			onclick: () => openLightbox(med.url, m.text)
+		})
+	}
+	if (med.kind === 'sticker') {
+		return h('img', { class: 'media-sticker', src: med.url, alt: 'Sticker', loading: 'lazy' })
+	}
+	if (med.kind === 'video') {
+		return h('video', { class: 'media-video', src: med.url, controls: true, preload: 'metadata' })
+	}
+	if (med.kind === 'audio') {
+		return h(
+			'div',
+			{ class: 'media-audio-wrap' },
+			h('span', {}, med.ptt ? '🎤' : '🎵'),
+			h('audio', { class: 'media-audio', src: med.url, controls: true, preload: 'metadata' })
+		)
+	}
+	return h(
+		'a',
+		{ class: 'media-doc', href: med.url, download: med.originalName || 'file', target: '_blank', rel: 'noopener' },
+		h('span', { style: 'font-size:22px' }, '📄'),
+		h(
+			'div',
+			{},
+			h('div', { class: 'media-doc-name' }, med.originalName || 'Document'),
+			h('div', { class: 'media-doc-meta' }, [fmtSize(med.size), med.mimetype].filter(Boolean).join(' · '))
+		)
+	)
+}
+
+function renderMessages(msgs: MessageView[], isGroup: boolean): Node[] {
+	if (!msgs.length) {
+		return [h('div', { class: 'empty' }, 'No messages loaded in this chat yet. New incoming and outgoing messages will appear here.')]
+	}
+	const out: Node[] = []
+	let lastDay = ''
+	for (const m of msgs) {
+		const day = new Date(m.ts * 1000).toDateString()
+		if (day !== lastDay) {
+			out.push(h('div', { class: 'day' }, new Date(m.ts * 1000).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })))
+			lastDay = day
+		}
+		const ticks = m.fromMe ? (m.status === 'read' || m.status === 'played' ? '✓✓' : m.status === 'delivered' ? '✓✓' : '✓') : ''
+		const isStickerOnly = m.media?.kind === 'sticker' && !m.isDeleted && !m.isViewOnce
+		const hideRedundantPlaceholder =
+			m.media && ['📷 Photo', '🎥 Video', '🎤 Voice message', '🎵 Audio', '✨ Sticker'].includes(m.text)
+
+		const flags: Node[] = []
+		if (m.isViewOnce) flags.push(h('span', { class: 'flag-badge view-once' }, '[This message was one-time]'))
+		if (m.isDeleted) flags.push(h('span', { class: 'flag-badge deleted' }, '[This message was deleted]'))
+
+		const bubbleClasses = [
+			'msg',
+			m.fromMe ? 'me' : '',
+			isStickerOnly ? 'sticker-only' : '',
+			m.isDeleted ? 'deleted' : '',
+			m.isViewOnce ? 'view-once' : ''
+		]
+			.filter(Boolean)
+			.join(' ')
+
+		out.push(
+			h(
+				'div',
+				{ class: `msg-wrap${m.fromMe ? ' me' : ''}` },
+				h(
+					'div',
+					{ class: bubbleClasses },
+					isGroup && !m.fromMe ? h('div', { class: 'sender' }, m.senderName) : null,
+					flags.length ? h('div', { class: 'msg-flags' }, flags) : null,
+					renderMedia(m),
+					!hideRedundantPlaceholder && !isStickerOnly ? h('div', { class: 'msg-text' }, m.text) : null,
+					h(
+						'div',
+						{ class: 'meta' },
+						new Date(m.ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+						ticks ? h('span', { class: `ticks${m.status === 'read' || m.status === 'played' ? ' read' : ''}` }, ticks) : null
+					)
+				),
+				m.reactions?.length
+					? h(
+							'div',
+							{ class: 'reactions' },
+							...m.reactions.map(r => h('span', { class: 'reaction-pill' }, r.count > 1 ? `${r.emoji} ${r.count}` : r.emoji))
+						)
+					: null
+			)
+		)
+	}
+	return out
+}
+
+function openLightbox(url: string, caption?: string) {
+	modal(
+		close => [
+			h('img', { src: url, alt: caption || 'Image' }),
+			caption && caption !== '📷 Photo' ? h('p', { style: 'margin:0;text-align:center' }, caption) : null,
+			h(
+				'div',
+				{ class: 'actions', style: 'margin-top:4px' },
+				h('a', { class: 'btn ghost', href: url, download: '', style: 'text-decoration:none' }, 'Download'),
+				h('button', { class: 'btn', onclick: close }, 'Close')
+			)
+		].filter(Boolean) as Node[],
+		'lightbox'
+	)
+}
+
+// ---------- right drawer ----------
+
+function showPanel(p: typeof panel) {
+	panel = panel === p ? null : p
+	void renderPanel()
+}
+
+async function renderPanel() {
+	const el = $('panel')
+	const a = cur()
+	if (!panel || !a) {
+		el.hidden = true
+		return
+	}
+	el.hidden = false
+	const titles = { calls: 'Call Log', receipts: 'Receipts Received', held: 'Held Messages', settings: 'Rules & Settings' }
+	let body: Node[] = []
+
+	if (panel === 'calls') {
+		const calls = await api.calls(a.id)
+		body = calls.length
+			? calls.map(c =>
+					h(
+						'div',
+						{ class: 'line' },
+						h('div', {}, h('span', { class: c.allowed ? 'ok' : 'bad' }, c.allowed ? 'Allowed' : 'Blocked'), ` · ${c.isVideo ? 'video' : 'voice'} · ${c.name}`),
+						h('div', { class: 'sub' }, `${new Date(c.date).toLocaleString()} — ${c.reason}`)
+					)
+				)
+			: [h('div', { class: 'empty' }, 'No call attempts logged yet.')]
+	} else if (panel === 'receipts') {
+		const rs = await api.receipts(a.id)
+		body = rs.length
+			? rs.map(r =>
+					h(
+						'div',
+						{ class: 'line' },
+						h('div', {}, h('b', {}, r.status), ` · ${r.name}`),
+						h('div', { class: 'sub' }, `${new Date(r.at).toLocaleString()}${r.text ? ` — “${r.text.slice(0, 60)}”` : ''}`)
+					)
+				)
+			: [h('div', { class: 'empty' }, 'No delivery/read receipts logged yet.')]
+	} else if (panel === 'held') {
+		const held = chats.filter(c => c.held)
+		body = [
+			h('p', { class: 'sub' }, 'Messages from held chats arrive silently while Study Mode is on.'),
+			...held.map(c =>
+				h('div', { class: 'setting' }, h('div', {}, c.name, h('div', { class: 'sub' }, `${c.held} held`)), h('button', { class: 'btn ghost', onclick: () => release(c.jid) }, 'Release'))
+			),
+			held.length ? h('button', { class: 'btn', onclick: () => release() }, 'Release all') : h('div', { class: 'empty' }, 'Nothing held right now.')
+		]
+	} else {
+		const p = await api.policy(a.id)
+		callModeCache = p.callMode
+		const people = (title: string, list: { jid: string; name: string }[], kind: PolicyList) => [
+			h('div', { class: 'section' }, title),
+			...(list.length
+				? list.map(x => h('div', { class: 'setting' }, h('span', {}, x.name), h('button', { class: 'x', title: 'Remove', onclick: () => setListed(kind, false, x.jid) }, '×')))
+				: [h('div', { class: 'sub' }, 'None yet. Toggle per chat in the chat header.')])
+		]
+		const modeBtn = (mode: CallMode, label: string) =>
+			h(
+				'button',
+				{
+					class: `seg-btn${p.callMode === mode ? ' on' : ''}`,
+					onclick: async () => {
+						await api.setCallMode(a.id, mode)
+						await renderAll()
+					}
+				},
+				label
+			)
+
+		body = [
+			h('div', { class: 'section' }, 'Calls during Study Mode'),
+			h('div', { class: 'segmented' }, modeBtn('blocklist', 'Blocklist'), modeBtn('allowlist', 'Allowlist'), modeBtn('everyone', 'Everyone')),
+			h(
+				'div',
+				{ class: 'sub', style: 'margin-bottom:8px' },
+				p.callMode === 'blocklist'
+					? 'Alert for all callers except people on your blocklist.'
+					: p.callMode === 'allowlist'
+						? 'Alert only for people on your allowlist.'
+						: 'Alert for every incoming call.'
+			),
+			p.callMode === 'allowlist'
+				? h(
+						'div',
+						{ class: 'setting' },
+						h('div', {}, 'Allow unknown numbers', h('div', { class: 'sub' }, 'Callers not in your contacts')),
+						h('button', { class: `switch${p.allowUnknown ? ' on' : ''}`, onclick: async () => { await api.setAllowUnknown(a.id, !p.allowUnknown); void renderPanel() } })
+					)
+				: null,
+			h('div', { class: 'section' }, 'Sync Preferences'),
+			h(
+				'div',
+				{ class: 'setting' },
+				h('div', {}, 'Import old chat messages on link', h('div', { class: 'sub' }, 'Off = sync contacts & groups only')),
+				h('button', { class: `switch${p.syncHistoryMessages ? ' on' : ''}`, onclick: async () => { await api.setSyncHistory(a.id, !p.syncHistoryMessages); void renderPanel() } })
+			),
+			...people('Send blue ticks (read receipts)', p.receiptAllowlist, 'receipt'),
+			...(p.callMode === 'blocklist' ? people('Blocked callers', p.callBlocklist, 'call-block') : people('Allowed callers', p.callAllowlist, 'call-allow')),
+			...people('Held chats during study', p.holdChats, 'hold'),
+			h('div', { class: 'section' }, 'Account'),
+			h(
+				'div',
+				{ class: 'setting' },
+				h('div', {}, a.id, h('div', { class: 'sub' }, stateText[a.state])),
+				a.state === 'open'
+					? h('button', { class: 'btn danger', onclick: () => confirmLogout(a.id) }, 'Unlink')
+					: h('button', { class: 'btn danger', onclick: () => forget(a.id) }, 'Remove')
+			)
+		].filter(Boolean) as Node[]
+	}
+
+	el.replaceChildren(
+		h('div', { class: 'panel-head' }, h('h3', {}, titles[panel]), h('button', { class: 'x', onclick: () => showPanel(null) }, '×')),
+		h('div', { class: 'panel-body' }, body)
+	)
+}
+
+// ---------- actions ----------
+
+async function renderAll() {
+	await loadAccounts()
+	await loadSidebarData()
+	renderSidebarHeader()
+	renderSidebarList()
+	await renderChat()
+	await renderPanel()
+}
+
+async function setListed(list: PolicyList, on: boolean, jid = openChat) {
+	if (!current || !jid) return
+	await guard(api.setListed(current, list, jid, on))
+	await renderAll()
+}
+
+async function release(chat?: string) {
+	if (!current) return
+	const n = await guard(api.release(current, chat))
+	if (n != null) toast(`Released ${n} message(s) to your inbox.`)
+	await renderAll()
+}
+
+async function toggleStudy(a: AccountView) {
+	const summary = await guard(api.setStudy(a.id, !a.studyMode))
+	await renderAll()
+	if (summary) {
+		modal(close => [
+			h('h3', {}, 'Study session finished'),
+			h('div', { class: 'stat' }, h('span', {}, 'Duration'), h('b', {}, `${summary.minutes} min`)),
+			h('div', { class: 'stat' }, h('span', {}, 'Blocked calls silenced'), h('b', {}, summary.blockedCalls)),
+			h('div', { class: 'stat' }, h('span', {}, 'Held messages released'), h('b', {}, summary.released)),
+			h('p', {}, 'Released messages are now in your inbox, still marked unread locally.'),
+			h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: close }, 'Done'))
+		])
+	}
+}
+
+function addAccountDialog() {
+	modal(close => {
+		const input = h('input', { placeholder: 'e.g. personal, study, spare' })
+		const go = async () => {
+			const id = input.value.trim()
+			if (!id) return
+			const ok = await guard(api.addAccount(id).then(() => true))
+			if (!ok) return
+			close()
+			qrFor = id
+			current = id
+			localStorage.setItem('account', id)
+			openChat = null
+			await renderAll()
+			const existingQr = await api.currentQr(id).catch(() => null)
+			showQr(id, existingQr)
+		}
+		input.addEventListener('keydown', e => e.key === 'Enter' && void go())
+		setTimeout(() => input.focus())
+		return [
+			h('h3', {}, 'Add WhatsApp Account'),
+			h('p', {}, 'Give this account a short name. A QR code will appear — scan it in WhatsApp › Linked devices › Link a device.'),
+			input,
+			h('p', { style: 'font-size:12px' }, '⚠ Unofficial client: test with a spare number first to avoid account restrictions.'),
+			h('div', { class: 'actions' }, h('button', { class: 'btn ghost', onclick: close }, 'Cancel'), h('button', { class: 'btn', onclick: go }, 'Generate QR'))
+		]
+	})
+}
+
+async function relink(id: string) {
+	qrFor = id
+	await guard(api.relink(id))
+	const existingQr = await api.currentQr(id).catch(() => null)
+	showQr(id, existingQr)
+}
+
+function showQr(acc: string, dataUrl: string | null) {
+	if (qrFor !== acc) return
+	modal(close => [
+		h('h3', {}, `Link "${acc}"`),
+		h('p', {}, '1. Open WhatsApp on your phone\n2. Tap Menu / Settings › Linked devices\n3. Tap Link a device and scan this QR code'),
+		dataUrl
+			? h('div', { class: 'qr-frame' }, h('img', { src: dataUrl, alt: 'WhatsApp QR code' }))
+			: h('div', { class: 'empty' }, 'Generating QR code…'),
+		h(
+			'div',
+			{ class: 'actions' },
+			h('button', { class: 'btn ghost', onclick: () => void relink(acc) }, 'Refresh QR'),
+			h('button', { class: 'btn', onclick: () => { qrFor = null; close() } }, 'Close')
+		)
+	])
+}
+
+function confirmLogout(id: string) {
+	modal(close => [
+		h('h3', {}, `Unlink "${id}"?`),
+		h('p', {}, 'Removes this client from WhatsApp Linked Devices. Local messages stay until you remove the account.'),
+		h(
+			'div',
+			{ class: 'actions' },
+			h('button', { class: 'btn ghost', onclick: close }, 'Cancel'),
+			h('button', { class: 'btn danger', onclick: async () => { close(); await guard(api.logout(id)); await renderAll() } }, 'Unlink')
+		)
+	])
+}
+
+function forget(id: string) {
+	modal(close => [
+		h('h3', {}, `Remove "${id}"?`),
+		h('p', {}, 'Permanently deletes local messages, cached media, logs, and rules for this account.'),
+		h(
+			'div',
+			{ class: 'actions' },
+			h('button', { class: 'btn ghost', onclick: close }, 'Cancel'),
+			h(
+				'button',
+				{
+					class: 'btn danger',
+					onclick: async () => {
+						close()
+						await guard(api.forget(id))
+						if (current === id) current = null
+						openChat = null
+						panel = null
+						await renderAll()
+					}
+				},
+				'Remove'
+			)
+		)
+	])
+}
+
+// ---------- wire persistent search & compose inputs once ----------
+
+function autoGrowTextarea(el: HTMLTextAreaElement) {
+	el.style.height = 'auto'
+	el.style.height = `${Math.min(el.scrollHeight, 120)}px`
+}
+
+function initStaticControls() {
+	const searchInput = $<HTMLInputElement>('sidebar-search-input')
+	const clearBtn = $<HTMLButtonElement>('sidebar-search-clear')
+	const searchForm = $<HTMLFormElement>('sidebar-search-form')
+
+	searchInput.addEventListener('input', () => {
+		filter = searchInput.value
+		clearBtn.hidden = !filter
+		renderSidebarList()
+	})
+	clearBtn.addEventListener('click', () => {
+		filter = ''
+		searchInput.value = ''
+		clearBtn.hidden = true
+		renderSidebarList()
+		searchInput.focus()
+	})
+	searchForm.addEventListener('submit', async e => {
+		e.preventDefault()
+		const a = cur()
+		if (!a) return
+		if (/^\+?[\d\s-]{7,}$/.test(filter.trim())) {
+			const jid = await guard(api.resolveChat(a.id, filter.trim()))
+			if (jid) {
+				filter = ''
+				searchInput.value = ''
+				clearBtn.hidden = true
+				await selectChat(jid)
+			}
+		}
+	})
+
+	const emojiBar = $('compose-emoji-bar')
+	const composeInput = $<HTMLTextAreaElement>('compose-input')
+	const composeForm = $<HTMLFormElement>('compose-form')
+
+	emojiBar.replaceChildren(
+		...QUICK_EMOJIS.map(em =>
+			h(
+				'button',
+				{
+					type: 'button',
+					class: 'emoji-btn',
+					onclick: () => {
+						const start = composeInput.selectionStart ?? composeInput.value.length
+						const end = composeInput.selectionEnd ?? composeInput.value.length
+						composeInput.value = composeInput.value.slice(0, start) + em + composeInput.value.slice(end)
+						composeInput.focus()
+						composeInput.setSelectionRange(start + em.length, start + em.length)
+						autoGrowTextarea(composeInput)
+					}
+				},
+				em
+			)
+		)
+	)
+
+	$('emoji-toggle').addEventListener('click', () => {
+		emojiBar.hidden = !emojiBar.hidden
+	})
+
+	composeInput.addEventListener('input', () => {
+		if (draftKey()) drafts.set(draftKey(), composeInput.value)
+		autoGrowTextarea(composeInput)
+	})
+	composeInput.addEventListener('keydown', e => {
+		if (e.key === 'Enter' && !e.shiftKey) {
+			e.preventDefault()
+			composeForm.requestSubmit()
+		}
+	})
+
+	composeForm.addEventListener('submit', async e => {
+		e.preventDefault()
+		const a = cur()
+		if (!a || !openChat) return
+		const text = composeInput.value
+		if (!text.trim()) return
+		composeInput.disabled = true
+		const ok = await guard(api.send(a.id, openChat, text).then(() => true))
+		composeInput.disabled = false
+		if (ok) {
+			composeInput.value = ''
+			drafts.delete(draftKey())
+			autoGrowTextarea(composeInput)
+		}
+		composeInput.focus()
+	})
+}
+
+// ---------- real-time SSE events ----------
+
+let refreshTimer: number | undefined
+let pendingChatRefresh = false
+
+function connectEvents() {
+	const es = new EventSource('/api/events')
+	es.addEventListener('refresh', ev => {
+		const { acc, chat } = JSON.parse((ev as MessageEvent).data) as { acc: string; chat?: string }
+		if (acc === current && (!chat || chat === openChat)) pendingChatRefresh = true
+		clearTimeout(refreshTimer)
+		refreshTimer = window.setTimeout(async () => {
+			await loadAccounts()
+			await loadSidebarData()
+			renderSidebarHeader()
+			renderSidebarList()
+			if (pendingChatRefresh) await renderChat(false)
+			pendingChatRefresh = false
+			if (panel && panel !== 'settings') await renderPanel()
+		}, 150)
+	})
+	es.addEventListener('qr', ev => {
+		const { acc, dataUrl } = JSON.parse((ev as MessageEvent).data) as { acc: string; dataUrl: string | null }
+		if (dataUrl) showQr(acc, dataUrl)
+		else if (qrFor === acc) {
+			qrFor = null
+			$('modal-root').innerHTML = ''
+		}
+	})
+	es.addEventListener('toast', ev => {
+		const { acc, text, level } = JSON.parse((ev as MessageEvent).data) as { acc: string; text: string; level: 'info' | 'warn' }
+		toast(`${acc}: ${text}`, level)
+	})
+	es.addEventListener('open-chat', async ev => {
+		const { acc, chat } = JSON.parse((ev as MessageEvent).data) as { acc: string; chat: string }
+		if (current !== acc) await selectAccount(acc)
+		await selectChat(chat)
+	})
+	es.addEventListener('incoming-call', ev => {
+		const data = JSON.parse((ev as MessageEvent).data) as IncomingCallEvent
+		showIncomingCallBanner(data)
+	})
+}
+
+initStaticControls()
+connectEvents()
+const reportFocus = () => void api.setFocus(document.visibilityState === 'visible' && document.hasFocus()).catch(() => {})
+window.addEventListener('focus', reportFocus)
+window.addEventListener('blur', reportFocus)
+document.addEventListener('visibilitychange', reportFocus)
+reportFocus()
+void renderAll()
