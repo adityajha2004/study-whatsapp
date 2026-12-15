@@ -313,20 +313,23 @@ await test('Quote-reply & two-way media (sendText/sendMedia + /api/send-media + 
 	const srv = await startServer(manager, { port: 0, webDir: path.resolve('dist/web') })
 	try {
 		const upload = async (fileName: string, mime: string, bytes: Buffer, caption = '', replyTo = '') => {
+			// Same wire format as the web UI: JSON metadata, then the file bytes.
+			const meta = Buffer.from(
+				JSON.stringify({
+					acc: 'media-test',
+					chat,
+					fileName,
+					mimetype: mime,
+					...(caption ? { caption } : {}),
+					...(replyTo ? { replyTo } : {})
+				})
+			)
 			const res = await fetch(`${srv.baseUrl}/api/send-media`, {
 				method: 'POST',
-				headers: {
-					'X-Auth-Token': srv.token,
-					'X-Acc': encodeURIComponent('media-test'),
-					'X-Chat': encodeURIComponent(chat),
-					'X-File-Name': encodeURIComponent(fileName),
-					'X-Mime-Type': encodeURIComponent(mime),
-					...(caption ? { 'X-Caption': encodeURIComponent(caption) } : {}),
-					...(replyTo ? { 'X-Reply-To': encodeURIComponent(replyTo) } : {})
-				},
-				body: bytes
+				headers: { 'X-Auth-Token': srv.token, 'X-Meta-Length': String(meta.length) },
+				body: Buffer.concat([meta, bytes])
 			})
-			assert.equal(res.status, 200)
+			assert.equal(res.status, 200, await res.text())
 		}
 
 		await upload('photo.png', 'image/png', Buffer.from([137, 80, 78, 71]), 'My notes', 'orig-1')
@@ -340,6 +343,21 @@ await test('Quote-reply & two-way media (sendText/sendMedia + /api/send-media + 
 
 		await upload('vector.svg', 'image/svg+xml', Buffer.from('<svg></svg>'))
 		assert.ok(sentCalls[3].content.document, 'SVG must be sent as document, never inline image')
+
+		// Media is cached under a message id chosen before sending, so the echo upsert reuses it.
+		assert.ok(sentCalls[1].opts?.messageId, 'sendMedia must pass a pre-generated messageId')
+
+		// Formats WhatsApp can't show as photos go as documents.
+		await upload('IMG_0001.heic', 'image/heic', Buffer.from([0, 0, 0, 24]))
+		assert.ok(sentCalls[4].content.document, 'HEIC must be sent as document')
+
+		// A long non-Latin caption no longer overflows the header size limit.
+		await upload('notes.pdf', 'application/pdf', Buffer.from('%PDF-1.4'), 'नमस्ते'.repeat(400))
+		assert.equal(sentCalls[5].content.caption, 'नमस्ते'.repeat(400))
+
+		// Replying to a message we don't have fails loudly instead of sending without the quote.
+		await assert.rejects(manager.send('media-test', chat, 'Hi', 'missing-id'), /no longer available/)
+		assert.equal(sentCalls.length, 6)
 	} finally {
 		await srv.close()
 		await manager.shutdown()

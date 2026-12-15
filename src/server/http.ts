@@ -201,27 +201,36 @@ export async function startServer(manager: AccountManager, opts: ServerOptions):
 			return
 		}
 
-		// Raw binary media upload: POST /api/send-media (up to 25 MB, zero base64 bloat)
+		// Raw binary media upload: POST /api/send-media (up to 25 MB, zero base64 bloat).
+		// Body = UTF-8 JSON metadata ({ acc, chat, fileName, mimetype, caption?, replyTo? }) followed by the
+		// file bytes; X-Meta-Length gives the JSON's byte length. Metadata stays out of headers so a long
+		// caption can't hit Node's header size limit.
 		if (method === 'POST' && url.pathname === '/api/send-media') {
 			try {
-				const dec = (v: string | string[] | undefined) => decodeURIComponent(String(Array.isArray(v) ? v[0] : (v ?? '')))
-				const accId = dec(req.headers['x-acc'])
-				const chat = dec(req.headers['x-chat'])
-				const fileName = dec(req.headers['x-file-name']) || 'file'
-				const mimetype = dec(req.headers['x-mime-type']) || 'application/octet-stream'
-				const caption = dec(req.headers['x-caption']) || undefined
-				const replyToId = dec(req.headers['x-reply-to']) || undefined
-				if (!accId || !chat) throw new Error('Missing account or chat header.')
+				const metaLen = Number(req.headers['x-meta-length'])
+				const MAX_META = 1024 * 1024
+				if (!Number.isInteger(metaLen) || metaLen <= 0 || metaLen > MAX_META) throw new Error('Missing or invalid X-Meta-Length header.')
 				const chunks: Buffer[] = []
 				let total = 0
-				const MAX_UPLOAD = 25 * 1024 * 1024
+				const MAX_UPLOAD = 25 * 1024 * 1024 + metaLen
 				for await (const chunk of req) {
 					const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
 					total += buf.length
 					if (total > MAX_UPLOAD) throw new Error('File exceeds the 25 MB upload limit.')
 					chunks.push(buf)
 				}
-				await manager.sendMedia(accId, chat, Buffer.concat(chunks), { fileName, mimetype, caption, replyToId })
+				const body = Buffer.concat(chunks)
+				if (body.length < metaLen) throw new Error('Upload is shorter than its metadata.')
+				const meta = JSON.parse(body.subarray(0, metaLen).toString('utf8'))
+				const str = (v: unknown) => (typeof v === 'string' ? v : '')
+				const accId = str(meta.acc)
+				const chat = str(meta.chat)
+				const fileName = str(meta.fileName) || 'file'
+				const mimetype = str(meta.mimetype) || 'application/octet-stream'
+				const caption = str(meta.caption) || undefined
+				const replyToId = str(meta.replyTo) || undefined
+				if (!accId || !chat) throw new Error('Missing account or chat.')
+				await manager.sendMedia(accId, chat, body.subarray(metaLen), { fileName, mimetype, caption, replyToId })
 				sendJson(res, 200, { ok: true, data: null })
 			} catch (e: any) {
 				sendJson(res, 400, { ok: false, error: e?.message ?? String(e) })

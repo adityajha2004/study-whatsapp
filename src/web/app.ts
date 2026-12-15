@@ -46,21 +46,26 @@ const api = {
 	openChat: (acc: string, chat: string | null) => call<{ receiptSent: boolean } | null>('openChat', acc, chat),
 	send: (acc: string, chat: string, text: string, replyToId?: string) => call<void>('send', acc, chat, text, replyToId),
 	sendMedia: async (acc: string, chat: string, file: File, caption?: string, replyToId?: string) => {
+		// Metadata goes in the body (JSON, then the file bytes), never in headers: a long caption would
+		// overflow the server's header size limit.
+		const meta = new TextEncoder().encode(
+			JSON.stringify({
+				acc,
+				chat,
+				fileName: file.name || 'file',
+				mimetype: file.type || 'application/octet-stream',
+				...(caption ? { caption } : {}),
+				...(replyToId ? { replyTo: replyToId } : {})
+			})
+		)
 		const res = await fetch('/api/send-media', {
 			method: 'POST',
-			headers: {
-				'Content-Type': 'application/octet-stream',
-				'X-Acc': encodeURIComponent(acc),
-				'X-Chat': encodeURIComponent(chat),
-				'X-File-Name': encodeURIComponent(file.name || 'file'),
-				'X-Mime-Type': encodeURIComponent(file.type || 'application/octet-stream'),
-				...(caption ? { 'X-Caption': encodeURIComponent(caption) } : {}),
-				...(replyToId ? { 'X-Reply-To': encodeURIComponent(replyToId) } : {})
-			},
-			body: file
+			headers: { 'Content-Type': 'application/octet-stream', 'X-Meta-Length': String(meta.byteLength) },
+			body: new Blob([meta, file])
 		})
-		const json = (await res.json()) as { ok: boolean; error?: string }
-		if (!res.ok || !json.ok) throw new Error(json.error || `Upload failed (${res.status})`)
+		// Error responses (e.g. from a proxy or the HTTP layer) may not be JSON.
+		const json = (await res.json().catch(() => null)) as { ok: boolean; error?: string } | null
+		if (!res.ok || !json?.ok) throw new Error(json?.error || `Upload failed (${res.status} ${res.statusText})`)
 	},
 	resolveChat: (acc: string, input: string) => call<string>('resolveChat', acc, input),
 	policy: (acc: string) => call<PolicyView>('policy', acc),
@@ -1224,7 +1229,9 @@ function initStaticControls() {
 	// Clipboard paste (images/files) right into the compose box
 	composeInput.addEventListener('paste', e => {
 		const file = e.clipboardData?.files?.[0]
-		if (file) {
+		// Apps like Excel and Word put an image of the copied content next to the text: paste the text then.
+		const hasText = !!e.clipboardData?.types.includes('text/plain')
+		if (file && !hasText) {
 			e.preventDefault()
 			setAttachment(file)
 		}
@@ -1238,7 +1245,8 @@ function initStaticControls() {
 		chatActive.classList.add('drag-over')
 	})
 	chatActive.addEventListener('dragleave', e => {
-		if (e.target === chatActive) chatActive.classList.remove('drag-over')
+		// Leaving through a child fires dragleave on that child: check where the pointer went instead.
+		if (!chatActive.contains(e.relatedTarget as Node | null)) chatActive.classList.remove('drag-over')
 	})
 	chatActive.addEventListener('drop', e => {
 		e.preventDefault()
@@ -1254,6 +1262,10 @@ function initStaticControls() {
 		const text = composeInput.value
 		const replyId = replyTarget?.id
 		if (!pendingFile && !text.trim()) return
+		// The user may switch chats while this sends (uploads can take a while): remember which chat it was.
+		const sentKey = draftKey()
+		const sentAcc = a.id
+		const sentChat = openChat
 
 		const sendBtn = $<HTMLButtonElement>('compose-send')
 		composeInput.disabled = true
@@ -1267,11 +1279,15 @@ function initStaticControls() {
 		composeInput.disabled = false
 		sendBtn.disabled = false
 		if (ok) {
-			composeInput.value = ''
-			drafts.delete(draftKey())
-			autoGrowTextarea(composeInput)
-			clearReply()
-			clearAttachment()
+			drafts.delete(sentKey)
+			// Only clear the compose box if it still belongs to the chat we sent to; switching chats
+			// already reset the reply and attachment, and the box now holds the other chat's draft.
+			if (current === sentAcc && openChat === sentChat) {
+				composeInput.value = ''
+				autoGrowTextarea(composeInput)
+				clearReply()
+				clearAttachment()
+			}
 		}
 		composeInput.focus()
 	})

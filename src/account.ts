@@ -8,6 +8,7 @@ import makeWASocket, {
 	DisconnectReason,
 	downloadMediaMessage,
 	fetchLatestBaileysVersion,
+	generateMessageIDV2,
 	isJidGroup,
 	isLidUser,
 	jidNormalizedUser,
@@ -924,11 +925,12 @@ export class Account extends EventEmitter {
 	private buildQuotedOption(chat: string, replyToId?: string): { quoted: WAMessage } | undefined {
 		if (!replyToId) return undefined
 		const target = this.findMessageById(replyToId, chat)
-		if (!target?.key) return undefined
+		// Don't silently send an unquoted message when the UI shows it as a reply.
+		if (!target?.key) throw new Error('The message you are replying to is no longer available. Cancel the reply and try again.')
 		return {
 			quoted: {
 				key: target.key,
-				message: { conversation: target.text }
+				message: quotedBody(target)
 			} as WAMessage
 		}
 	}
@@ -958,7 +960,8 @@ export class Account extends EventEmitter {
 
 		let kind: StoredMedia['kind']
 		let payload: any
-		if (mime.startsWith('image/') && mime !== 'image/svg+xml') {
+		// Only formats WhatsApp shows as photos; HEIC, BMP, TIFF, AVIF, GIF, SVG and the like go as documents.
+		if (mime === 'image/jpeg' || mime === 'image/png' || mime === 'image/webp') {
 			kind = 'image'
 			payload = { image: buffer, mimetype: mime, ...(caption ? { caption } : {}) }
 		} else if (mime.startsWith('video/')) {
@@ -972,30 +975,39 @@ export class Account extends EventEmitter {
 			payload = { document: buffer, mimetype: mime, fileName: safeOriginal, ...(caption ? { caption } : {}) }
 		}
 
-		const sent = await this.sock.sendMessage(canon, payload, sendOpts)
-		const msgId = sent?.key?.id
-		if (msgId) {
-			fs.mkdirSync(this.mediaDir, { recursive: true })
-			const safeId = msgId.replace(/[^a-zA-Z0-9_-]/g, '_')
-			const ext = extFromMime(mime, safeOriginal, kind)
-			const storedName = `${safeId}.${ext}`
-			fs.writeFileSync(path.join(this.mediaDir, storedName), buffer)
-			const storedMedia: StoredMedia = {
-				kind,
-				fileName: storedName,
-				mimetype: mime,
-				originalName: safeOriginal,
-				size: buffer.length
-			}
-			// Attach immediately if upsert already ran, otherwise hold for the echo upsert.
-			const existing = this.findMessageById(msgId, canon)
-			if (existing && !existing.media) {
-				existing.media = storedMedia
-				this.emit('chat-updated', canon)
-			} else if (!existing) {
-				this.pendingSentMedia.set(msgId, storedMedia)
-				setTimeout(() => this.pendingSentMedia.delete(msgId), 60_000)
-			}
+		// Pick the message id ourselves and cache the media under it *before* sending: Baileys emits the
+		// echo upsert for our own message while sendMessage is still running, and onMessage must find it
+		// here instead of downloading the file we just uploaded.
+		const msgId = generateMessageIDV2(this.sock.user?.id)
+		fs.mkdirSync(this.mediaDir, { recursive: true })
+		const safeId = msgId.replace(/[^a-zA-Z0-9_-]/g, '_')
+		const ext = extFromMime(mime, safeOriginal, kind)
+		const storedName = `${safeId}.${ext}`
+		const storedPath = path.join(this.mediaDir, storedName)
+		fs.writeFileSync(storedPath, buffer)
+		const storedMedia: StoredMedia = {
+			kind,
+			fileName: storedName,
+			mimetype: mime,
+			originalName: safeOriginal,
+			size: buffer.length
+		}
+		this.pendingSentMedia.set(msgId, storedMedia)
+		// unref: never keep the process alive just to expire this cache entry.
+		setTimeout(() => this.pendingSentMedia.delete(msgId), 60_000).unref()
+
+		try {
+			await this.sock.sendMessage(canon, payload, { ...sendOpts, messageId: msgId })
+		} catch (e) {
+			this.pendingSentMedia.delete(msgId)
+			fs.rmSync(storedPath, { force: true })
+			throw e
+		}
+		// If the echo was stored without media anyway, attach it now.
+		const existing = this.findMessageById(msgId, canon)
+		if (existing && !existing.media) {
+			existing.media = storedMedia
+			this.emit('chat-updated', canon)
 		}
 	}
 
@@ -1157,6 +1169,34 @@ function extFromMime(mime: string, originalName: string | undefined, kind: Store
 	}
 	if (map[clean]) return map[clean]
 	return kind === 'image' ? 'jpg' : kind === 'video' ? 'mp4' : kind === 'audio' ? 'ogg' : kind === 'sticker' ? 'webp' : 'bin'
+}
+
+/** Placeholder texts messageText() makes up for media without a caption. */
+const MEDIA_PLACEHOLDERS = new Set(['📷 Photo', '🎥 Video', '🎤 Voice message', '🎵 Audio', '✨ Sticker'])
+
+/** Rebuild a quotable message body from what we stored, so a reply to a photo quotes a photo, not its placeholder text. */
+function quotedBody(target: StoredMessage): any {
+	const med = target.media
+	if (!med) return { conversation: target.text }
+	const caption = MEDIA_PLACEHOLDERS.has(target.text) ? {} : { caption: target.text }
+	switch (med.kind) {
+		case 'image':
+			return { imageMessage: { mimetype: med.mimetype, ...caption } }
+		case 'video':
+			return { videoMessage: { mimetype: med.mimetype, ...caption } }
+		case 'audio':
+			return { audioMessage: { mimetype: med.mimetype, ptt: !!med.ptt } }
+		case 'sticker':
+			return { stickerMessage: { mimetype: med.mimetype } }
+		default:
+			return {
+				documentMessage: {
+					mimetype: med.mimetype,
+					fileName: med.originalName,
+					...(target.text !== med.originalName ? caption : {})
+				}
+			}
+	}
 }
 
 export function messageText(m: WAMessage, preUnwrapped?: any): string {
