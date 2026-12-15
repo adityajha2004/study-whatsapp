@@ -23,6 +23,32 @@ The installer contains the app; testers do not need a GitHub account, Git, Node.
 - **Selective Read Receipts:** Opening a chat marks it read locally; blue ticks are sent only to allowlisted contacts/groups.
 - **Study Mode & Call Blocklist/Allowlist:** Block noisy callers silently (logged, never rejected) while alerting for non-blocked callers so you can answer on your phone or official WhatsApp Desktop.
 
+## How does it compare with official WhatsApp Desktop?
+
+Both apps link to your own WhatsApp account. **Study WhatsApp is an unofficial app**, so consider the benefits and limits before linking a number you rely on.
+
+### What Study WhatsApp adds
+
+| What matters | Study WhatsApp | Official WhatsApp Desktop |
+| --- | --- | --- |
+| Fewer distractions | Study Mode can move chosen chats into a **Held Messages** area and keep them quiet until you release them. | You can mute or archive chats, but there is no matching study holding area. |
+| Control over call alerts | Choose which callers this app alerts you about during Study Mode. Silenced calls are logged; the caller is not rejected. | You get normal call alerts and can answer calls on your PC. |
+| Blue ticks | Choose which contacts and groups this app sends read receipts to. | The usual read-receipts setting is on or off for most chats. |
+| Deleted and view-once content | Can keep local copies of some incoming deleted messages and view-once media received while this app is connected. | Deleted messages are replaced with a deletion notice, and view-once media disappears after it is opened. |
+
+### Where the official app is better
+
+| What matters | Study WhatsApp | Official WhatsApp Desktop |
+| --- | --- | --- |
+| Account safety and support | Uses an unofficial connection method. WhatsApp does not support it, and using it may lead to account restrictions or a ban. | Made and supported by WhatsApp. |
+| Voice and video calls | Can alert you about calls, but you must answer on your phone or the official app. Silencing an alert here does not stop the call on your other devices. | Lets you make and answer voice and video calls on your PC, including screen sharing. |
+| Full set of features | Focuses on chats and study controls; it does not include features such as Status updates or screen sharing. | Includes chats, calls, Status, screen sharing, and more. |
+| Message privacy on your PC | Saves login keys, messages, and media locally. Keeping deleted or view-once content can go against what the sender expected, so protect your Windows account and data folder. | Follows WhatsApp's normal delete and view-once behavior. |
+| Updates and installer trust | You download updates from this GitHub repository yourself. The current Windows installer is not code signed. | Distributed and updated through official WhatsApp channels, including the Microsoft Store on Windows. |
+| Older chats | By default, it syncs contacts and groups without importing old messages; you can turn history import on before linking. | Provides the usual synced chat history on desktop. |
+
+**A note about blue ticks:** This app's rule controls what *this app* sends. Your phone and other linked devices may behave differently. For official-app details, see WhatsApp's pages about [Windows Desktop](https://www.whatsapp.com/download/windows), [read receipts](https://faq.whatsapp.com/665923838265756/), [deleted messages](https://faq.whatsapp.com/1370476507114859/), [view-once media](https://faq.whatsapp.com/578442220724722/), and [the risks of unofficial linked apps](https://faq.whatsapp.com/378279804439436/).
+
 ## Run
 Requires Node.js 20+.
 
