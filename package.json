@@ -1,0 +1,30 @@
+{
+  "name": "study-whatsapp",
+  "version": "1.0.0",
+  "description": "Study-mode WhatsApp client (Stage 1 prototype)",
+  "scripts": {
+    "start": "tsx src/cli.ts",
+    "cli": "tsx src/cli.ts",
+    "build": "node scripts/build.mjs",
+    "app": "node scripts/build.mjs && electron .",
+    "typecheck": "tsc --noEmit"
+  },
+  "type": "module",
+  "dependencies": {
+    "baileys": "^7.2.3",
+    "pino": "^10.4.0",
+    "qrcode": "^1.5.4",
+    "qrcode-terminal": "^0.12.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/qrcode": "^1.5.6",
+    "@types/qrcode-terminal": "^0.12.2",
+    "electron": "^45.7.0",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.23.16",
+    "typescript": "^7.0.2"
+  },
+  "private": true,
+  "main": "dist/main.js"
+}

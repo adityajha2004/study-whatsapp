@@ -1,0 +1,4 @@
+node_modules/
+# Contains WhatsApp login keys and message logs: never commit or share.
+data/
+dist/
