@@ -59,6 +59,12 @@ export interface MediaView {
 	ptt?: boolean
 }
 
+export interface QuotedView {
+	id: string
+	senderName: string
+	text: string
+}
+
 export interface MessageView {
 	id: string
 	fromMe: boolean
@@ -73,6 +79,7 @@ export interface MessageView {
 	isDeleted?: boolean
 	deletedAt?: number
 	reactions?: { emoji: string; count: number }[]
+	quoted?: QuotedView
 }
 
 export interface CallView {

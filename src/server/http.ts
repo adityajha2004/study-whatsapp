@@ -201,6 +201,34 @@ export async function startServer(manager: AccountManager, opts: ServerOptions):
 			return
 		}
 
+		// Raw binary media upload: POST /api/send-media (up to 25 MB, zero base64 bloat)
+		if (method === 'POST' && url.pathname === '/api/send-media') {
+			try {
+				const dec = (v: string | string[] | undefined) => decodeURIComponent(String(Array.isArray(v) ? v[0] : (v ?? '')))
+				const accId = dec(req.headers['x-acc'])
+				const chat = dec(req.headers['x-chat'])
+				const fileName = dec(req.headers['x-file-name']) || 'file'
+				const mimetype = dec(req.headers['x-mime-type']) || 'application/octet-stream'
+				const caption = dec(req.headers['x-caption']) || undefined
+				const replyToId = dec(req.headers['x-reply-to']) || undefined
+				if (!accId || !chat) throw new Error('Missing account or chat header.')
+				const chunks: Buffer[] = []
+				let total = 0
+				const MAX_UPLOAD = 25 * 1024 * 1024
+				for await (const chunk of req) {
+					const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+					total += buf.length
+					if (total > MAX_UPLOAD) throw new Error('File exceeds the 25 MB upload limit.')
+					chunks.push(buf)
+				}
+				await manager.sendMedia(accId, chat, Buffer.concat(chunks), { fileName, mimetype, caption, replyToId })
+				sendJson(res, 200, { ok: true, data: null })
+			} catch (e: any) {
+				sendJson(res, 400, { ok: false, error: e?.message ?? String(e) })
+			}
+			return
+		}
+
 		// RPC-style JSON API: POST /api/<method> with { args: [...] }
 		if (method === 'POST' && url.pathname.startsWith('/api/')) {
 			const action = url.pathname.slice('/api/'.length)
@@ -293,7 +321,7 @@ async function dispatch(m: AccountManager, action: string, args: any[]): Promise
 		case 'openChat':
 			return m.openChat(args[0], args[1])
 		case 'send':
-			return m.send(args[0], args[1], args[2])
+			return m.send(args[0], args[1], args[2], args[3])
 		case 'resolveChat':
 			return m.resolveChat(args[0], args[1])
 		case 'policy':

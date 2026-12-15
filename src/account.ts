@@ -30,6 +30,12 @@ export interface StoredMedia {
 	ptt?: boolean
 }
 
+export interface QuotedInfo {
+	id: string
+	senderName: string
+	text: string
+}
+
 export interface StoredMessage {
 	id: string
 	chat: string
@@ -48,6 +54,7 @@ export interface StoredMessage {
 	deletedAt?: number
 	/** Map of normalized sender JID -> emoji reaction string. */
 	reactions?: Record<string, string>
+	quoted?: QuotedInfo
 }
 
 export interface ContactInfo {
@@ -140,6 +147,7 @@ export class Account extends EventEmitter {
 	private cachedReadReceiptsPrivacy?: string
 	private lastGroupSyncAt = 0
 	private sockLogger?: pino.Logger
+	private readonly pendingSentMedia = new Map<string, StoredMedia>()
 
 	constructor(
 		readonly id: string,
@@ -855,8 +863,11 @@ export class Account extends EventEmitter {
 		// Replays after a reconnect would be dropped by insert() anyway: skip them before downloading media.
 		if ([this.messages, this.held].some(b => b.get(chat)?.some(x => x.id === msgId))) return
 
-		// Download incoming media (always download view-once immediately before CDN URLs expire).
-		const media = await this.downloadIncomingMedia(m, inner, msgId)
+		// Reuse pre-cached outgoing media if we just sent it; otherwise download incoming media.
+		const preCached = this.pendingSentMedia.get(msgId)
+		if (preCached) this.pendingSentMedia.delete(msgId)
+		const media = preCached ?? (await this.downloadIncomingMedia(m, inner, msgId))
+		const quoted = this.extractQuoted(inner, chat)
 
 		const stored: StoredMessage = {
 			id: msgId,
@@ -870,7 +881,8 @@ export class Account extends EventEmitter {
 			readLocally: !!m.key.fromMe || fromHistory,
 			status: m.key.fromMe ? 'sent' : undefined,
 			...(media ? { media } : {}),
-			...(isViewOnce ? { isViewOnce: true } : {})
+			...(isViewOnce ? { isViewOnce: true } : {}),
+			...(quoted ? { quoted } : {})
 		}
 
 		if (m.pushName && !isJidGroup(chat) && !m.key.fromMe && !this.chatNames.has(chat)) {
@@ -883,6 +895,108 @@ export class Account extends EventEmitter {
 		this.log.append(isHeld ? 'held' : 'messages', stored)
 		if (!isHeld) this.emit('chat-updated', chat)
 		if (live && !stored.fromMe) this.emit(isHeld ? 'held' : 'message', stored)
+	}
+
+	private extractQuoted(inner: any, chat: string): QuotedInfo | undefined {
+		const ctx =
+			inner?.extendedTextMessage?.contextInfo ??
+			inner?.imageMessage?.contextInfo ??
+			inner?.videoMessage?.contextInfo ??
+			inner?.audioMessage?.contextInfo ??
+			inner?.documentMessage?.contextInfo ??
+			inner?.stickerMessage?.contextInfo
+		if (!ctx?.stanzaId || !ctx?.quotedMessage) return undefined
+		const participant = ctx.participant ? this.canonicalJid(ctx.participant) : undefined
+		const existing = this.findMessageById(ctx.stanzaId, chat)
+		const senderName = participant
+			? this.isMe(participant)
+				? 'You'
+				: this.displayName(participant)
+			: existing?.fromMe
+				? 'You'
+				: existing
+					? (existing.pushName ?? this.displayName(existing.sender))
+					: this.displayName(chat)
+		const text = messageText({ key: { remoteJid: chat }, message: ctx.quotedMessage } as WAMessage)
+		return { id: ctx.stanzaId, senderName, text }
+	}
+
+	private buildQuotedOption(chat: string, replyToId?: string): { quoted: WAMessage } | undefined {
+		if (!replyToId) return undefined
+		const target = this.findMessageById(replyToId, chat)
+		if (!target?.key) return undefined
+		return {
+			quoted: {
+				key: target.key,
+				message: { conversation: target.text }
+			} as WAMessage
+		}
+	}
+
+	async sendText(chat: string, text: string, replyToId?: string) {
+		if (!this.sock || this.state !== 'open') throw new Error(`${this.id} is not connected.`)
+		if (!text.trim()) return
+		const canon = this.canonicalJid(chat)
+		const opts = this.buildQuotedOption(canon, replyToId)
+		await this.sock.sendMessage(canon, { text }, opts)
+	}
+
+	async sendMedia(
+		chat: string,
+		buffer: Buffer,
+		opts: { fileName: string; mimetype: string; caption?: string; replyToId?: string }
+	) {
+		if (!this.sock || this.state !== 'open') throw new Error(`${this.id} is not connected.`)
+		if (!buffer.length) throw new Error('File is empty.')
+		if (buffer.length > MAX_MEDIA_BYTES) throw new Error('File exceeds the 25 MB limit.')
+
+		const canon = this.canonicalJid(chat)
+		const safeOriginal = path.basename(opts.fileName || 'file').replace(/[\r\n]/g, '')
+		const mime = (opts.mimetype || 'application/octet-stream').split(';')[0].trim().toLowerCase()
+		const caption = opts.caption?.trim() || undefined
+		const sendOpts = this.buildQuotedOption(canon, opts.replyToId)
+
+		let kind: StoredMedia['kind']
+		let payload: any
+		if (mime.startsWith('image/') && mime !== 'image/svg+xml') {
+			kind = 'image'
+			payload = { image: buffer, mimetype: mime, ...(caption ? { caption } : {}) }
+		} else if (mime.startsWith('video/')) {
+			kind = 'video'
+			payload = { video: buffer, mimetype: mime, ...(caption ? { caption } : {}) }
+		} else if (mime.startsWith('audio/')) {
+			kind = 'audio'
+			payload = { audio: buffer, mimetype: mime, ptt: false }
+		} else {
+			kind = 'document'
+			payload = { document: buffer, mimetype: mime, fileName: safeOriginal, ...(caption ? { caption } : {}) }
+		}
+
+		const sent = await this.sock.sendMessage(canon, payload, sendOpts)
+		const msgId = sent?.key?.id
+		if (msgId) {
+			fs.mkdirSync(this.mediaDir, { recursive: true })
+			const safeId = msgId.replace(/[^a-zA-Z0-9_-]/g, '_')
+			const ext = extFromMime(mime, safeOriginal, kind)
+			const storedName = `${safeId}.${ext}`
+			fs.writeFileSync(path.join(this.mediaDir, storedName), buffer)
+			const storedMedia: StoredMedia = {
+				kind,
+				fileName: storedName,
+				mimetype: mime,
+				originalName: safeOriginal,
+				size: buffer.length
+			}
+			// Attach immediately if upsert already ran, otherwise hold for the echo upsert.
+			const existing = this.findMessageById(msgId, canon)
+			if (existing && !existing.media) {
+				existing.media = storedMedia
+				this.emit('chat-updated', canon)
+			} else if (!existing) {
+				this.pendingSentMedia.set(msgId, storedMedia)
+				setTimeout(() => this.pendingSentMedia.delete(msgId), 60_000)
+			}
+		}
 	}
 
 	/** Move held messages back into the inbox. Returns how many moved. */

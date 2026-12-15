@@ -44,7 +44,24 @@ const api = {
 	messages: (acc: string, chat: string) => call<MessageView[]>('messages', acc, chat),
 	setFocus: (focused: boolean) => call<void>('setFocus', focused),
 	openChat: (acc: string, chat: string | null) => call<{ receiptSent: boolean } | null>('openChat', acc, chat),
-	send: (acc: string, chat: string, text: string) => call<void>('send', acc, chat, text),
+	send: (acc: string, chat: string, text: string, replyToId?: string) => call<void>('send', acc, chat, text, replyToId),
+	sendMedia: async (acc: string, chat: string, file: File, caption?: string, replyToId?: string) => {
+		const res = await fetch('/api/send-media', {
+			method: 'POST',
+			headers: {
+				'Content-Type': 'application/octet-stream',
+				'X-Acc': encodeURIComponent(acc),
+				'X-Chat': encodeURIComponent(chat),
+				'X-File-Name': encodeURIComponent(file.name || 'file'),
+				'X-Mime-Type': encodeURIComponent(file.type || 'application/octet-stream'),
+				...(caption ? { 'X-Caption': encodeURIComponent(caption) } : {}),
+				...(replyToId ? { 'X-Reply-To': encodeURIComponent(replyToId) } : {})
+			},
+			body: file
+		})
+		const json = (await res.json()) as { ok: boolean; error?: string }
+		if (!res.ok || !json.ok) throw new Error(json.error || `Upload failed (${res.status})`)
+	},
 	resolveChat: (acc: string, input: string) => call<string>('resolveChat', acc, input),
 	policy: (acc: string) => call<PolicyView>('policy', acc),
 	setListed: (acc: string, list: PolicyList, chat: string, on: boolean) => call<void>('setListed', acc, list, chat, on),
@@ -96,6 +113,9 @@ let panel: null | 'calls' | 'receipts' | 'held' | 'settings' = null
 let qrFor: string | null = null
 let callModeCache: CallMode = 'blocklist'
 const drafts = new Map<string, string>()
+let replyTarget: { id: string; senderName: string; text: string } | null = null
+let pendingFile: File | null = null
+let pendingFilePreviewUrl: string | null = null
 
 const QUICK_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏', '🔥', '✅', '📚', '🎉', '👌', '🤝']
 const AVATAR_COLORS = ['#00a884', '#25d366', '#34b7f1', '#6b7cff', '#d65db1', '#ff8066', '#e69f00', '#008069']
@@ -126,6 +146,40 @@ function fmtSize(bytes?: number) {
 	if (bytes < 1024) return `${bytes} B`
 	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
 	return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+/** Safely turn http(s):// and www. URLs into clickable <a> nodes with zero innerHTML. */
+function linkifyText(text: string): (Node | string)[] {
+	const re = /(https?:\/\/[^\s<>()]+|www\.[^\s<>()]+)/gi
+	const nodes: (Node | string)[] = []
+	let last = 0
+	for (const match of text.matchAll(re)) {
+		const raw = match[0]
+		const idx = match.index ?? 0
+		if (idx > last) nodes.push(text.slice(last, idx))
+		// Strip trailing sentence punctuation from URLs.
+		let clean = raw
+		let trail = ''
+		while (clean.length > 1 && /[.,!?;:)\]]$/.test(clean)) {
+			trail = clean.slice(-1) + trail
+			clean = clean.slice(0, -1)
+		}
+		const href = /^https?:\/\//i.test(clean) ? clean : `https://${clean}`
+		try {
+			const parsed = new URL(href)
+			if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+				nodes.push(h('a', { class: 'msg-link', href: parsed.href, target: '_blank', rel: 'noopener noreferrer' }, clean))
+			} else {
+				nodes.push(clean)
+			}
+		} catch {
+			nodes.push(clean)
+		}
+		if (trail) nodes.push(trail)
+		last = idx + raw.length
+	}
+	if (last < text.length) nodes.push(text.slice(last))
+	return nodes.length ? nodes : [text]
 }
 
 async function guard<T>(p: Promise<T>): Promise<T | undefined> {
@@ -503,6 +557,8 @@ async function selectChat(jid: string) {
 	if (draftKey()) drafts.set(draftKey(), input.value)
 
 	openChat = jid
+	clearReply()
+	clearAttachment()
 	const r = await guard(api.openChat(current, jid))
 
 	input.value = drafts.get(draftKey()) ?? ''
@@ -609,9 +665,11 @@ async function renderChat(forceScrollBottom = false) {
 	$('compose-as').replaceChildren('Sending as ', h('b', {}, `${a.id}${a.me ? ` (+${a.me})` : ''}`))
 	const input = $<HTMLTextAreaElement>('compose-input')
 	const sendBtn = $<HTMLButtonElement>('compose-send')
+	const attachBtn = $<HTMLButtonElement>('attach-btn')
 	input.disabled = a.state !== 'open'
 	sendBtn.disabled = a.state !== 'open'
-	input.placeholder = a.state === 'open' ? 'Type a message' : `${a.id} is not connected`
+	attachBtn.disabled = a.state !== 'open'
+	input.placeholder = pendingFile ? 'Add a caption (optional)…' : a.state === 'open' ? 'Type a message' : `${a.id} is not connected`
 }
 
 function renderMedia(m: MessageView): Node | null {
@@ -687,14 +745,23 @@ function renderMessages(msgs: MessageView[], isGroup: boolean): Node[] {
 		out.push(
 			h(
 				'div',
-				{ class: `msg-wrap${m.fromMe ? ' me' : ''}` },
+				{ class: `msg-wrap${m.fromMe ? ' me' : ''}`, 'data-msg-id': m.id },
 				h(
 					'div',
 					{ class: bubbleClasses },
+					h('button', { type: 'button', class: 'msg-reply-btn', title: 'Reply to this message', onclick: () => setReply(m) }, '↩'),
 					isGroup && !m.fromMe ? h('div', { class: 'sender' }, m.senderName) : null,
+					m.quoted
+						? h(
+								'div',
+								{ class: 'quoted-box', onclick: () => scrollToMessage(m.quoted!.id) },
+								h('div', { class: 'quoted-sender' }, m.quoted.senderName),
+								h('div', { class: 'quoted-text' }, m.quoted.text)
+							)
+						: null,
 					flags.length ? h('div', { class: 'msg-flags' }, flags) : null,
 					renderMedia(m),
-					!hideRedundantPlaceholder && !isStickerOnly ? h('div', { class: 'msg-text' }, m.text) : null,
+					!hideRedundantPlaceholder && !isStickerOnly ? h('div', { class: 'msg-text' }, ...linkifyText(m.text)) : null,
 					h(
 						'div',
 						{ class: 'meta' },
@@ -986,6 +1053,90 @@ function forget(id: string) {
 
 // ---------- wire persistent search & compose inputs once ----------
 
+function setReply(m: MessageView) {
+	replyTarget = { id: m.id, senderName: m.fromMe ? 'You' : m.senderName, text: m.text }
+	renderComposeStrips()
+	$<HTMLTextAreaElement>('compose-input').focus()
+}
+
+function clearReply() {
+	replyTarget = null
+	renderComposeStrips()
+}
+
+function setAttachment(file: File) {
+	if (file.size > 25 * 1024 * 1024) {
+		toast('File exceeds the 25 MB limit.', 'warn')
+		return
+	}
+	if (pendingFilePreviewUrl) URL.revokeObjectURL(pendingFilePreviewUrl)
+	pendingFile = file
+	pendingFilePreviewUrl = file.type.startsWith('image/') && file.type !== 'image/svg+xml' ? URL.createObjectURL(file) : null
+	renderComposeStrips()
+	$<HTMLTextAreaElement>('compose-input').focus()
+}
+
+function clearAttachment() {
+	if (pendingFilePreviewUrl) URL.revokeObjectURL(pendingFilePreviewUrl)
+	pendingFile = null
+	pendingFilePreviewUrl = null
+	const fileInput = $<HTMLInputElement>('compose-file')
+	if (fileInput) fileInput.value = ''
+	renderComposeStrips()
+}
+
+function renderComposeStrips() {
+	const replyEl = $('compose-reply')
+	if (replyTarget) {
+		replyEl.hidden = false
+		replyEl.replaceChildren(
+			h(
+				'div',
+				{ class: 'compose-strip-body' },
+				h('div', { class: 'compose-strip-title' }, `Replying to ${replyTarget.senderName}`),
+				h('div', { class: 'compose-strip-sub' }, replyTarget.text)
+			),
+			h('button', { type: 'button', class: 'x', title: 'Cancel reply', onclick: clearReply }, '×')
+		)
+	} else {
+		replyEl.hidden = true
+	}
+
+	const attachEl = $('compose-attach')
+	if (pendingFile) {
+		attachEl.hidden = false
+		const thumb = pendingFilePreviewUrl
+			? h('img', { class: 'attach-thumb', src: pendingFilePreviewUrl, alt: pendingFile.name })
+			: h('span', { style: 'font-size:24px' }, pendingFile.type.startsWith('video/') ? '🎥' : pendingFile.type.startsWith('audio/') ? '🎵' : '📄')
+		attachEl.replaceChildren(
+			thumb,
+			h(
+				'div',
+				{ class: 'compose-strip-body' },
+				h('div', { class: 'compose-strip-title' }, pendingFile.name || 'Attachment'),
+				h('div', { class: 'compose-strip-sub' }, [fmtSize(pendingFile.size), pendingFile.type || 'file'].filter(Boolean).join(' · '))
+			),
+			h('button', { type: 'button', class: 'x', title: 'Remove attachment', onclick: clearAttachment }, '×')
+		)
+	} else {
+		attachEl.hidden = true
+	}
+	const input = $<HTMLTextAreaElement>('compose-input')
+	if (input && !input.disabled) input.placeholder = pendingFile ? 'Add a caption (optional)…' : 'Type a message'
+}
+
+function scrollToMessage(id: string) {
+	const el = document.querySelector<HTMLElement>(`.msg-wrap[data-msg-id="${CSS.escape(id)}"]`)
+	if (!el) return
+	el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+	const bubble = el.querySelector('.msg')
+	if (bubble) {
+		bubble.classList.remove('flash')
+		void (bubble as HTMLElement).offsetWidth
+		bubble.classList.add('flash')
+	}
+}
+
 function autoGrowTextarea(el: HTMLTextAreaElement) {
 	el.style.height = 'auto'
 	el.style.height = `${Math.min(el.scrollHeight, 120)}px`
@@ -1063,19 +1214,64 @@ function initStaticControls() {
 		}
 	})
 
+	const fileInput = $<HTMLInputElement>('compose-file')
+	$('attach-btn').addEventListener('click', () => fileInput.click())
+	fileInput.addEventListener('change', () => {
+		const f = fileInput.files?.[0]
+		if (f) setAttachment(f)
+	})
+
+	// Clipboard paste (images/files) right into the compose box
+	composeInput.addEventListener('paste', e => {
+		const file = e.clipboardData?.files?.[0]
+		if (file) {
+			e.preventDefault()
+			setAttachment(file)
+		}
+	})
+
+	// Drag-and-drop files onto the active chat pane
+	const chatActive = $('chat-active')
+	chatActive.addEventListener('dragover', e => {
+		if (!openChat) return
+		e.preventDefault()
+		chatActive.classList.add('drag-over')
+	})
+	chatActive.addEventListener('dragleave', e => {
+		if (e.target === chatActive) chatActive.classList.remove('drag-over')
+	})
+	chatActive.addEventListener('drop', e => {
+		e.preventDefault()
+		chatActive.classList.remove('drag-over')
+		const file = e.dataTransfer?.files?.[0]
+		if (file && openChat) setAttachment(file)
+	})
+
 	composeForm.addEventListener('submit', async e => {
 		e.preventDefault()
 		const a = cur()
 		if (!a || !openChat) return
 		const text = composeInput.value
-		if (!text.trim()) return
+		const replyId = replyTarget?.id
+		if (!pendingFile && !text.trim()) return
+
+		const sendBtn = $<HTMLButtonElement>('compose-send')
 		composeInput.disabled = true
-		const ok = await guard(api.send(a.id, openChat, text).then(() => true))
+		sendBtn.disabled = true
+		let ok: boolean | undefined
+		if (pendingFile) {
+			ok = await guard(api.sendMedia(a.id, openChat, pendingFile, text.trim() || undefined, replyId).then(() => true))
+		} else {
+			ok = await guard(api.send(a.id, openChat, text, replyId).then(() => true))
+		}
 		composeInput.disabled = false
+		sendBtn.disabled = false
 		if (ok) {
 			composeInput.value = ''
 			drafts.delete(draftKey())
 			autoGrowTextarea(composeInput)
+			clearReply()
+			clearAttachment()
 		}
 		composeInput.focus()
 	})

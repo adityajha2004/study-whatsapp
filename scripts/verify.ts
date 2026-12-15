@@ -253,5 +253,98 @@ await test('Pillar 5: Multi-account isolation and authenticated local HTTP serve
 	}
 })
 
+// 6. Quote-reply + Two-way media (images, videos, audio, docs, SVG-as-doc) + /api/send-media
+await test('Quote-reply & two-way media (sendText/sendMedia + /api/send-media + persistence)', async () => {
+	const manager = new AccountManager()
+	const acc = manager.registerAccount('media-test', false)
+	const sentCalls: { jid: string; content: any; opts: any }[] = []
+	let seq = 1
+	acc.sock = {
+		user: { id: '910000000000:1@s.whatsapp.net' },
+		signalRepository: { lidMapping: { getPNForLID: async () => null, getLIDForPN: async () => null } },
+		sendMessage: async (jid: string, content: any, opts: any) => {
+			sentCalls.push({ jid, content, opts })
+			return { key: { id: `sent-${seq++}`, remoteJid: jid, fromMe: true } }
+		}
+	} as any
+	acc.state = 'open'
+
+	const chat = '915555555555@s.whatsapp.net'
+	await (acc as any).onMessage(
+		{
+			key: { id: 'orig-1', remoteJid: chat, fromMe: false },
+			pushName: 'Riya',
+			message: { conversation: 'Check https://example.com/notes.pdf' },
+			messageTimestamp: 1700000200
+		},
+		true
+	)
+
+	// Incoming reply-to-quote message
+	await (acc as any).onMessage(
+		{
+			key: { id: 'reply-in-1', remoteJid: chat, fromMe: false },
+			pushName: 'Riya',
+			message: {
+				extendedTextMessage: {
+					text: 'See page 2',
+					contextInfo: {
+						stanzaId: 'orig-1',
+						quotedMessage: { conversation: 'Check https://example.com/notes.pdf' }
+					}
+				}
+			},
+			messageTimestamp: 1700000201
+		},
+		true
+	)
+	const inReply = acc.messages.get(chat)?.find(m => m.id === 'reply-in-1')
+	assert.equal(inReply?.quoted?.id, 'orig-1')
+	assert.equal(inReply?.quoted?.senderName, 'Riya')
+	assert.equal(inReply?.quoted?.text, 'Check https://example.com/notes.pdf')
+
+	// Outgoing text reply passes Baileys { quoted } option
+	await manager.send('media-test', chat, 'Got it!', 'orig-1')
+	assert.equal(sentCalls.length, 1)
+	assert.equal(sentCalls[0].content.text, 'Got it!')
+	assert.equal(sentCalls[0].opts?.quoted?.key?.id, 'orig-1')
+
+	// Outgoing media over HTTP /api/send-media: image, PDF document, and SVG (must route as document, not inline image)
+	const srv = await startServer(manager, { port: 0, webDir: path.resolve('dist/web') })
+	try {
+		const upload = async (fileName: string, mime: string, bytes: Buffer, caption = '', replyTo = '') => {
+			const res = await fetch(`${srv.baseUrl}/api/send-media`, {
+				method: 'POST',
+				headers: {
+					'X-Auth-Token': srv.token,
+					'X-Acc': encodeURIComponent('media-test'),
+					'X-Chat': encodeURIComponent(chat),
+					'X-File-Name': encodeURIComponent(fileName),
+					'X-Mime-Type': encodeURIComponent(mime),
+					...(caption ? { 'X-Caption': encodeURIComponent(caption) } : {}),
+					...(replyTo ? { 'X-Reply-To': encodeURIComponent(replyTo) } : {})
+				},
+				body: bytes
+			})
+			assert.equal(res.status, 200)
+		}
+
+		await upload('photo.png', 'image/png', Buffer.from([137, 80, 78, 71]), 'My notes', 'orig-1')
+		assert.ok(sentCalls[1].content.image)
+		assert.equal(sentCalls[1].content.caption, 'My notes')
+		assert.equal(sentCalls[1].opts?.quoted?.key?.id, 'orig-1')
+
+		await upload('syllabus.pdf', 'application/pdf', Buffer.from('%PDF-1.4'), 'Syllabus')
+		assert.ok(sentCalls[2].content.document)
+		assert.equal(sentCalls[2].content.fileName, 'syllabus.pdf')
+
+		await upload('vector.svg', 'image/svg+xml', Buffer.from('<svg></svg>'))
+		assert.ok(sentCalls[3].content.document, 'SVG must be sent as document, never inline image')
+	} finally {
+		await srv.close()
+		await manager.shutdown()
+	}
+})
+
 fs.rmSync(tmpDir, { recursive: true, force: true })
 console.log(`\nAll ${passed} verification checks passed!`)

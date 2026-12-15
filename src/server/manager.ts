@@ -305,7 +305,8 @@ export class AccountManager extends EventEmitter {
 			...(m.isDeleted ? { isDeleted: true, deletedAt: m.deletedAt } : {}),
 			...(reactionCounts.size
 				? { reactions: [...reactionCounts.entries()].map(([emoji, count]) => ({ emoji, count })) }
-				: {})
+				: {}),
+			...(m.quoted ? { quoted: m.quoted } : {})
 		}
 	}
 
@@ -392,11 +393,17 @@ export class AccountManager extends EventEmitter {
 		return { receiptSent: r.receiptSent }
 	}
 
-	async send(acc: string, chat: string, text: string) {
-		const a = this.get(acc)
-		if (!a.sock || a.state !== 'open') throw new Error(`${acc} is not connected.`)
-		if (!text.trim()) return
-		await a.sock.sendMessage(a.canonicalJid(chat), { text })
+	async send(acc: string, chat: string, text: string, replyToId?: string) {
+		await this.get(acc).sendText(chat, text, replyToId)
+	}
+
+	async sendMedia(
+		acc: string,
+		chat: string,
+		buffer: Buffer,
+		opts: { fileName: string; mimetype: string; caption?: string; replyToId?: string }
+	) {
+		await this.get(acc).sendMedia(chat, buffer, opts)
 	}
 
 	resolveChat(_acc: string, input: string): string {

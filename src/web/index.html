@@ -30,10 +30,14 @@
 				<div id="chat-notice" class="notice" hidden></div>
 				<div id="chat-messages" class="messages"></div>
 				<footer id="chat-compose" class="compose">
+					<div id="compose-reply" class="compose-strip" hidden></div>
+					<div id="compose-attach" class="compose-strip" hidden></div>
 					<div id="compose-emoji-bar" class="emoji-bar" hidden></div>
 					<div class="compose-as" id="compose-as"></div>
 					<form id="compose-form" class="compose-form">
 						<button type="button" id="emoji-toggle" class="icon-btn" title="Insert emoji">😊</button>
+						<button type="button" id="attach-btn" class="icon-btn" title="Attach image, video, audio, or document">📎</button>
+						<input type="file" id="compose-file" hidden />
 						<textarea id="compose-input" rows="1" placeholder="Type a message"></textarea>
 						<button type="submit" id="compose-send" class="send-btn" title="Send message">➤</button>
 					</form>

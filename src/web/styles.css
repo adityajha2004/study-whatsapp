@@ -1114,3 +1114,124 @@ button {
 	#sidebar { width: 260px; min-width: 220px; }
 	#panel { position: fixed; right: 0; top: 0; bottom: 0; z-index: 25; box-shadow: var(--shadow); }
 }
+
+/* ---------- quote-reply, clickable links, attachments & drag-drop ---------- */
+.msg-link {
+	color: var(--tick-read);
+	text-decoration: underline;
+	word-break: break-all;
+}
+.msg-link:hover {
+	opacity: 0.85;
+}
+.msg-reply-btn {
+	position: absolute;
+	top: 4px;
+	right: -30px;
+	width: 24px;
+	height: 24px;
+	border-radius: 50%;
+	border: 1px solid var(--border);
+	background: var(--bg-panel);
+	color: var(--text-muted);
+	font-size: 12px;
+	display: grid;
+	place-items: center;
+	opacity: 0;
+	transition: opacity 0.12s;
+}
+.msg.me .msg-reply-btn {
+	right: auto;
+	left: -30px;
+}
+.msg-wrap:hover .msg-reply-btn,
+.msg-reply-btn:focus {
+	opacity: 1;
+}
+.msg-reply-btn:hover {
+	color: var(--accent);
+	border-color: var(--accent);
+}
+.quoted-box {
+	background: rgba(0, 0, 0, 0.16);
+	border-left: 3px solid var(--accent);
+	border-radius: 6px;
+	padding: 5px 8px;
+	margin-bottom: 5px;
+	cursor: pointer;
+	max-width: 100%;
+}
+.quoted-box:hover {
+	background: rgba(0, 0, 0, 0.24);
+}
+.quoted-sender {
+	font-size: 11.5px;
+	font-weight: 700;
+	color: var(--accent);
+	margin-bottom: 1px;
+}
+.quoted-text {
+	font-size: 12px;
+	color: var(--text-muted);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.msg.flash {
+	animation: msgFlash 1.2s ease;
+}
+@keyframes msgFlash {
+	0%, 100% { box-shadow: 0 1px 1.5px rgba(0, 0, 0, 0.16); }
+	30% { box-shadow: 0 0 0 3px var(--accent); }
+}
+.compose-strip {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	padding: 8px 10px;
+	margin-bottom: 8px;
+	border-radius: 8px;
+	background: var(--bg-app);
+	border-left: 3px solid var(--accent);
+}
+.compose-strip[hidden] {
+	display: none;
+}
+.compose-strip-body {
+	flex: 1;
+	min-width: 0;
+}
+.compose-strip-title {
+	font-size: 12px;
+	font-weight: 700;
+	color: var(--accent);
+}
+.compose-strip-sub {
+	font-size: 12.5px;
+	color: var(--text-muted);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.attach-thumb {
+	width: 44px;
+	height: 44px;
+	border-radius: 6px;
+	object-fit: cover;
+	flex: none;
+}
+#chat-active.drag-over::after {
+	content: 'Drop file to send';
+	position: absolute;
+	inset: 14px;
+	border: 2px dashed var(--accent);
+	border-radius: 14px;
+	background: rgba(11, 20, 26, 0.82);
+	color: var(--accent);
+	font-size: 20px;
+	font-weight: 700;
+	display: grid;
+	place-items: center;
+	z-index: 20;
+	pointer-events: none;
+}
