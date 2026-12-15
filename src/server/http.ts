@@ -230,8 +230,8 @@ export async function startServer(manager: AccountManager, opts: ServerOptions):
 				const caption = str(meta.caption) || undefined
 				const replyToId = str(meta.replyTo) || undefined
 				if (!accId || !chat) throw new Error('Missing account or chat.')
-				await manager.sendMedia(accId, chat, body.subarray(metaLen), { fileName, mimetype, caption, replyToId })
-				sendJson(res, 200, { ok: true, data: null })
+				const result = await manager.sendMedia(accId, chat, body.subarray(metaLen), { fileName, mimetype, caption, replyToId })
+				sendJson(res, 200, { ok: true, data: result })
 			} catch (e: any) {
 				sendJson(res, 400, { ok: false, error: e?.message ?? String(e) })
 			}

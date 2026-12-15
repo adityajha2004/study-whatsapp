@@ -403,7 +403,7 @@ export class AccountManager extends EventEmitter {
 		buffer: Buffer,
 		opts: { fileName: string; mimetype: string; caption?: string; replyToId?: string }
 	) {
-		await this.get(acc).sendMedia(chat, buffer, opts)
+		return this.get(acc).sendMedia(chat, buffer, opts)
 	}
 
 	resolveChat(_acc: string, input: string): string {

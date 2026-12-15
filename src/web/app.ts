@@ -64,8 +64,9 @@ const api = {
 			body: new Blob([meta, file])
 		})
 		// Error responses (e.g. from a proxy or the HTTP layer) may not be JSON.
-		const json = (await res.json().catch(() => null)) as { ok: boolean; error?: string } | null
+		const json = (await res.json().catch(() => null)) as { ok: boolean; data?: { captionSent: boolean }; error?: string } | null
 		if (!res.ok || !json?.ok) throw new Error(json?.error || `Upload failed (${res.status} ${res.statusText})`)
+		return json.data ?? { captionSent: true }
 	},
 	resolveChat: (acc: string, input: string) => call<string>('resolveChat', acc, input),
 	policy: (acc: string) => call<PolicyView>('policy', acc),
@@ -108,6 +109,7 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getEleme
 let accounts: AccountView[] = []
 let current: string | null = localStorage.getItem('account')
 let openChat: string | null = null
+let chatRenderVersion = 0
 let chats: ChatView[] = []
 let contacts: ContactView[] = []
 let groups: GroupView[] = []
@@ -577,11 +579,13 @@ async function selectChat(jid: string) {
 }
 
 async function renderChat(forceScrollBottom = false) {
+	const version = ++chatRenderVersion
 	const emptyEl = $('chat-empty')
 	const activeEl = $('chat-active')
 	const a = cur()
+	const chat = openChat
 
-	if (!a || !openChat) {
+	if (!a || !chat) {
 		activeEl.hidden = true
 		emptyEl.hidden = false
 		emptyEl.replaceChildren(
@@ -612,9 +616,10 @@ async function renderChat(forceScrollBottom = false) {
 	emptyEl.hidden = true
 	activeEl.hidden = false
 
-	const [c, msgs] = await Promise.all([api.chat(a.id, openChat), api.messages(a.id, openChat)])
-	const name = c?.name ?? openChat.split('@')[0]
-	const isGroup = c?.isGroup ?? openChat.endsWith('@g.us')
+	const [c, msgs] = await Promise.all([api.chat(a.id, chat), api.messages(a.id, chat)])
+	if (version !== chatRenderVersion || current !== a.id || openChat !== chat) return
+	const name = c?.name ?? chat.split('@')[0]
+	const isGroup = c?.isGroup ?? chat.endsWith('@g.us')
 
 	const toggle = (list: PolicyList, on: boolean, onText: string, offText: string, tone: '' | 'amber' | 'red' = '') =>
 		h(
@@ -638,7 +643,7 @@ async function renderChat(forceScrollBottom = false) {
 			: toggle('call-allow', !!c.callsAllowed, '📞 Calls: allowed', '🔕 Calls: blocked in study')
 
 	$('chat-header').replaceChildren(
-		h('div', { class: 'avatar', style: `background:${avatarColor(openChat)}` }, isGroup ? '👥' : initials(name)),
+		h('div', { class: 'avatar', style: `background:${avatarColor(chat)}` }, isGroup ? '👥' : initials(name)),
 		h('div', { class: 'who' }, h('div', { class: 'name' }, name), h('small', {}, subText)),
 		h(
 			'div',
@@ -654,7 +659,7 @@ async function renderChat(forceScrollBottom = false) {
 		notice.hidden = false
 		notice.replaceChildren(
 			h('span', {}, `${c.held} message(s) held in Study Mode.`),
-			h('button', { class: 'btn ghost', onclick: () => release(openChat!) }, 'Release now')
+				h('button', { class: 'btn ghost', onclick: () => release(chat) }, 'Release now')
 		)
 	} else {
 		notice.hidden = true
@@ -1271,21 +1276,31 @@ function initStaticControls() {
 		composeInput.disabled = true
 		sendBtn.disabled = true
 		let ok: boolean | undefined
+		let captionFailed = false
 		if (pendingFile) {
-			ok = await guard(api.sendMedia(a.id, openChat, pendingFile, text.trim() || undefined, replyId).then(() => true))
+			const result = await guard(api.sendMedia(a.id, openChat, pendingFile, text.trim() || undefined, replyId))
+			ok = !!result
+			captionFailed = result?.captionSent === false
 		} else {
 			ok = await guard(api.send(a.id, openChat, text, replyId).then(() => true))
 		}
 		composeInput.disabled = false
 		sendBtn.disabled = false
 		if (ok) {
-			drafts.delete(sentKey)
+			if (captionFailed) {
+				drafts.set(sentKey, text)
+				toast('Audio sent, but its caption failed. Send the text separately.', 'warn')
+			} else {
+				drafts.delete(sentKey)
+			}
 			// Only clear the compose box if it still belongs to the chat we sent to; switching chats
 			// already reset the reply and attachment, and the box now holds the other chat's draft.
 			if (current === sentAcc && openChat === sentChat) {
-				composeInput.value = ''
-				autoGrowTextarea(composeInput)
-				clearReply()
+				if (!captionFailed) {
+					composeInput.value = ''
+					autoGrowTextarea(composeInput)
+					clearReply()
+				}
 				clearAttachment()
 			}
 		}

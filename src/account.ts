@@ -149,6 +149,7 @@ export class Account extends EventEmitter {
 	private lastGroupSyncAt = 0
 	private sockLogger?: pino.Logger
 	private readonly pendingSentMedia = new Map<string, StoredMedia>()
+	private readonly incomingByChat = new Map<string, Promise<void>>()
 
 	constructor(
 		readonly id: string,
@@ -517,7 +518,7 @@ export class Account extends EventEmitter {
 			let importedMessages = 0
 			if (this.policy.syncHistoryMessages) {
 				for (const m of messages) {
-					await this.onMessage(m, false, true)
+					await this.queueMessage(m, false, true)
 					importedMessages++
 				}
 				for (const c of chats) {
@@ -568,7 +569,9 @@ export class Account extends EventEmitter {
 		})
 
 		sock.ev.on('messages.upsert', ({ messages, type }) => {
-			for (const m of messages) void this.onMessage(m, type === 'notify')
+			for (const m of messages) {
+				void this.queueMessage(m, type === 'notify').catch(e => this.emit('status', `message failed: ${e}`))
+			}
 		})
 
 		// Incoming receipts for messages you sent (1:1): status 3 delivered, 4 read, 5 played.
@@ -817,6 +820,17 @@ export class Account extends EventEmitter {
 		}
 	}
 
+	private queueMessage(m: WAMessage, live: boolean, fromHistory = false): Promise<void> {
+		const chat = m.key.remoteJid ? this.canonicalJid(m.key.remoteJid) : ''
+		const previous = this.incomingByChat.get(chat) ?? Promise.resolve()
+		const next = previous.catch(() => {}).then(() => this.onMessage(m, live, fromHistory))
+		this.incomingByChat.set(chat, next)
+		void next.finally(() => {
+			if (this.incomingByChat.get(chat) === next) this.incomingByChat.delete(chat)
+		}).catch(() => {})
+		return next
+	}
+
 	private async onMessage(m: WAMessage, live: boolean, fromHistory = false) {
 		const rawChat = m.key.remoteJid
 		if (!rawChat || rawChat === 'status@broadcast' || !m.message) return
@@ -1009,6 +1023,16 @@ export class Account extends EventEmitter {
 			existing.media = storedMedia
 			this.emit('chat-updated', canon)
 		}
+		// WhatsApp audio messages do not carry captions. Send the text separately so it is not lost.
+		if (kind === 'audio' && caption) {
+			try {
+				await this.sock.sendMessage(canon, { text: caption }, sendOpts)
+			} catch {
+				// Tell the UI the audio succeeded, so retrying only resends the text.
+				return { captionSent: false }
+			}
+		}
+		return { captionSent: true }
 	}
 
 	/** Move held messages back into the inbox. Returns how many moved. */

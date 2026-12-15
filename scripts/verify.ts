@@ -253,7 +253,50 @@ await test('Pillar 5: Multi-account isolation and authenticated local HTTP serve
 	}
 })
 
-// 6. Quote-reply + Two-way media (images, videos, audio, docs, SVG-as-doc) + /api/send-media
+// 6. Incoming messages in one chat must stay ordered while a media download is pending.
+await test('Incoming revoke and reaction wait for their media message without blocking other chats', async () => {
+	const acc = new Account('ordering-test', defaultPolicy)
+	const chat = '915555555556@s.whatsapp.net'
+	const otherChat = '915555555557@s.whatsapp.net'
+	let started!: () => void
+	let release!: () => void
+	const downloadStarted = new Promise<void>(resolve => (started = resolve))
+	const downloadDone = new Promise<any>(resolve => {
+		release = () => resolve({ kind: 'image', fileName: 'cached.png', mimetype: 'image/png' })
+	})
+	;(acc as any).downloadIncomingMedia = async (_m: unknown, inner: any) => {
+		if (!inner.imageMessage) return undefined
+		started()
+		return downloadDone
+	}
+
+	const original = (acc as any).queueMessage(
+		{ key: { id: 'slow-media', remoteJid: chat, fromMe: false }, message: { imageMessage: { caption: 'Notes' } } },
+		true
+	)
+	await downloadStarted
+	const revoke = (acc as any).queueMessage(
+		{ key: { id: 'revoke', remoteJid: chat, fromMe: false }, message: { protocolMessage: { type: 0, key: { id: 'slow-media' } } } },
+		true
+	)
+	const reaction = (acc as any).queueMessage(
+		{ key: { id: 'reaction', remoteJid: chat, fromMe: false }, message: { reactionMessage: { key: { id: 'slow-media' }, text: '👍' } } },
+		true
+	)
+	await (acc as any).queueMessage(
+		{ key: { id: 'other-chat', remoteJid: otherChat, fromMe: false }, message: { conversation: 'Hello' } },
+		true
+	)
+	assert.equal(acc.messages.get(otherChat)?.[0]?.text, 'Hello')
+	assert.equal(acc.messages.get(chat), undefined)
+	release()
+	await Promise.all([original, revoke, reaction])
+	const stored = acc.messages.get(chat)?.find(m => m.id === 'slow-media')
+	assert.equal(stored?.isDeleted, true)
+	assert.equal(stored?.reactions?.[chat], '👍')
+})
+
+// 7. Quote-reply + Two-way media (images, videos, audio, docs, SVG-as-doc) + /api/send-media
 await test('Quote-reply & two-way media (sendText/sendMedia + /api/send-media + persistence)', async () => {
 	const manager = new AccountManager()
 	const acc = manager.registerAccount('media-test', false)
@@ -329,7 +372,9 @@ await test('Quote-reply & two-way media (sendText/sendMedia + /api/send-media + 
 				headers: { 'X-Auth-Token': srv.token, 'X-Meta-Length': String(meta.length) },
 				body: Buffer.concat([meta, bytes])
 			})
-			assert.equal(res.status, 200, await res.text())
+			const json = await res.json() as { ok: boolean; data?: { captionSent: boolean }; error?: string }
+			assert.equal(res.status, 200, JSON.stringify(json))
+			return json.data
 		}
 
 		await upload('photo.png', 'image/png', Buffer.from([137, 80, 78, 71]), 'My notes', 'orig-1')
@@ -355,9 +400,26 @@ await test('Quote-reply & two-way media (sendText/sendMedia + /api/send-media + 
 		await upload('notes.pdf', 'application/pdf', Buffer.from('%PDF-1.4'), 'नमस्ते'.repeat(400))
 		assert.equal(sentCalls[5].content.caption, 'नमस्ते'.repeat(400))
 
+		// Audio has no native WhatsApp caption field: send its caption as a following text message.
+		const audioResult = await upload('lecture.mp3', 'audio/mpeg', Buffer.from([1, 2, 3]), 'Listen to this')
+		assert.equal(audioResult?.captionSent, true)
+		assert.ok(sentCalls[6].content.audio)
+		assert.equal(sentCalls[7].content.text, 'Listen to this')
+
+		// If that text send fails, report partial success so the UI retries only the caption.
+		const normalSendMessage = acc.sock!.sendMessage
+		acc.sock!.sendMessage = (async (...args: any[]) => {
+			if (args[1]?.text === 'Retry this caption') throw new Error('caption send failed')
+			return (normalSendMessage as any)(...args)
+		}) as any
+		const partial = await upload('second.mp3', 'audio/mpeg', Buffer.from([4, 5, 6]), 'Retry this caption')
+		assert.equal(partial?.captionSent, false)
+		assert.ok(sentCalls[8].content.audio)
+		acc.sock!.sendMessage = normalSendMessage
+
 		// Replying to a message we don't have fails loudly instead of sending without the quote.
 		await assert.rejects(manager.send('media-test', chat, 'Hi', 'missing-id'), /no longer available/)
-		assert.equal(sentCalls.length, 6)
+		assert.equal(sentCalls.length, 9)
 	} finally {
 		await srv.close()
 		await manager.shutdown()
