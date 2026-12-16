@@ -1,6 +1,6 @@
 {
   "name": "study-whatsapp",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "Study-mode WhatsApp client for Browser & Desktop (Electron)",
   "scripts": {
     "start": "tsx src/cli.ts",

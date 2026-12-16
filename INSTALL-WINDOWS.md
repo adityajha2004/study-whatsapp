@@ -8,7 +8,7 @@ You do **not** need to install Git, Node.js, or any programming tools.
 
 1. On your PC, open [the Study WhatsApp Releases page](https://github.com/adityajha2004/study-whatsapp/releases/latest) in your browser. You do not need a GitHub account to download from this public repository.
 2. Find **Assets** under the latest release. If the list is collapsed, click **Assets** to expand it.
-3. Click **`Study-WhatsApp-Setup-2.0.1-x64.exe`**. Save it to **Downloads**. Do not choose **Source code (zip)**; that contains developer files, not the installer.
+3. Click **`Study-WhatsApp-Setup-2.0.2-x64.exe`**. Save it to **Downloads**. Do not choose **Source code (zip)**; that contains developer files, not the installer.
 4. Open **File Explorer → Downloads**, then double-click the downloaded `.exe`.
 5. Windows may say **Unknown publisher** or show a SmartScreen warning because this release is not code signed. Check that the file came from this repository's release page. If you trust it and wish to continue, choose **More info → Run anyway** when those buttons are offered. You can check its SHA-256 hash against the `SHA256SUMS.txt` file in the same release before running it.
 6. Follow the installation wizard. The default location is fine. It installs for your Windows account and creates Start menu and desktop shortcuts.

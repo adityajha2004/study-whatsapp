@@ -7,7 +7,7 @@ A personal WhatsApp client for distraction-free study sessions—with **Browser*
 ## Try it on Windows without Git or Node.js
 
 1. Open this repository's [Releases page](https://github.com/adityajha2004/study-whatsapp/releases/latest).
-2. Under **Assets**, download `Study-WhatsApp-Setup-2.0.1-x64.exe`.
+2. Under **Assets**, download `Study-WhatsApp-Setup-2.0.2-x64.exe`.
 3. Run the installer, then open **Study WhatsApp** from the Start menu or desktop shortcut.
 4. In the app, select **Link WhatsApp Account**, give the account a name, and select **Generate QR**. Scan that QR code from WhatsApp on your own phone under **Linked devices → Link a device**.
 
