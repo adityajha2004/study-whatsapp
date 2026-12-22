@@ -11,6 +11,7 @@ export type LogStream =
 	| 'local-reads'
 	| 'released'
 	| 'deletes'
+	| 'expired'
 	| 'reactions'
 	| 'media-evicted'
 

@@ -121,7 +121,7 @@ export async function startServer(manager: AccountManager, opts: ServerOptions):
 
 		if (!isAuthed(req, url)) {
 			res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' })
-			res.end('Unauthorized. Open Study WhatsApp via the tokenized link printed in your terminal.')
+			res.end('Unauthorized. Open WhatsApp X via the tokenized link printed in your terminal.')
 			return
 		}
 
@@ -180,7 +180,7 @@ export async function startServer(manager: AccountManager, opts: ServerOptions):
 						'Accept-Ranges': 'bytes',
 						'Content-Length': end - start + 1,
 						'Content-Type': contentType,
-						'Cache-Control': 'private, max-age=3600',
+						'Cache-Control': 'no-store',
 						...safety
 					})
 					fs.createReadStream(filePath, { start, end }).pipe(res)
@@ -189,7 +189,7 @@ export async function startServer(manager: AccountManager, opts: ServerOptions):
 						'Content-Length': stat.size,
 						'Accept-Ranges': 'bytes',
 						'Content-Type': contentType,
-						'Cache-Control': 'private, max-age=3600',
+						'Cache-Control': 'no-store',
 						...safety
 					})
 					fs.createReadStream(filePath).pipe(res)
@@ -230,7 +230,8 @@ export async function startServer(manager: AccountManager, opts: ServerOptions):
 				const caption = str(meta.caption) || undefined
 				const replyToId = str(meta.replyTo) || undefined
 				if (!accId || !chat) throw new Error('Missing account or chat.')
-				const result = await manager.sendMedia(accId, chat, body.subarray(metaLen), { fileName, mimetype, caption, replyToId })
+				const result = await manager.sendMedia(accId, chat, body.subarray(metaLen), { fileName, mimetype, caption, replyToId,
+					viewOnce: meta.viewOnce === true, deleteOnRead: meta.deleteOnRead === true })
 				sendJson(res, 200, { ok: true, data: result })
 			} catch (e: any) {
 				sendJson(res, 400, { ok: false, error: e?.message ?? String(e) })
@@ -341,8 +342,14 @@ async function dispatch(m: AccountManager, action: string, args: any[]): Promise
 			return m.setCallMode(args[0], args[1])
 		case 'setAllowUnknown':
 			return m.setAllowUnknown(args[0], args[1])
-		case 'setSyncHistory':
-			return m.setSyncHistory(args[0], args[1])
+		case 'setPromotions':
+			return m.setPromotions(args[0], args[1])
+		case 'setTimer':
+			return m.setTimer(args[0], args[1], args[2])
+		case 'forward':
+			return m.get(args[0]).forward(args[1], args[2], args[3])
+		case 'deleteMessage':
+			return m.get(args[0]).deleteMessage(args[1], args[2])
 		case 'setStudy':
 			return m.setStudy(args[0], args[1])
 		case 'calls':

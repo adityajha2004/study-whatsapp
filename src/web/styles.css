@@ -1,58 +1,29 @@
-:root,
-[data-theme='dark'] {
-	--bg-app: #111b21;
-	--bg-rail: #111b21;
-	--bg-panel: #202c33;
-	--bg-sidebar: #111b21;
-	--bg-hover: #202c33;
-	--bg-active: #2a3942;
-	--bg-chat: #0b141a;
-	--bg-input: #2a3942;
-	--bg-bubble-out: #005c4b;
-	--bg-bubble-in: #202c33;
-	--bg-day: #182229;
-	--bg-modal: #233138;
-	--border: #222d34;
-	--text: #e9edef;
-	--text-muted: #8696a0;
-	--accent: #00a884;
-	--accent-hover: #06cf9c;
-	--accent-soft: rgba(0, 168, 132, 0.16);
-	--tick-read: #53bdeb;
-	--warn: #f5b942;
+:root {
+	color-scheme: dark;
+	--bg-app: #000;
+	--bg-rail: #000;
+	--bg-panel: #080a09;
+	--bg-sidebar: #000;
+	--bg-hover: #111412;
+	--bg-active: #19211e;
+	--bg-chat: #000;
+	--bg-input: #151816;
+	--bg-bubble-out: #064432;
+	--bg-bubble-in: #171a19;
+	--bg-day: #101211;
+	--bg-modal: #0d100f;
+	--border: #252a28;
+	--text: #f4f7f6;
+	--text-muted: #a2aca7;
+	--accent: #41dfaa;
+	--accent-hover: #72efc4;
+	--accent-soft: rgba(65, 223, 170, 0.11);
+	--tick-read: #72cfff;
+	--warn: #f5bd58;
 	--warn-soft: rgba(245, 185, 66, 0.16);
-	--danger: #f15c6d;
+	--danger: #ff8995;
 	--danger-soft: rgba(241, 92, 109, 0.16);
 	--shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
-	--wallpaper-opacity: 0.06;
-}
-
-[data-theme='light'] {
-	--bg-app: #f0f2f5;
-	--bg-rail: #f0f2f5;
-	--bg-panel: #f0f2f5;
-	--bg-sidebar: #ffffff;
-	--bg-hover: #f5f6f6;
-	--bg-active: #f0f2f5;
-	--bg-chat: #efeae2;
-	--bg-input: #ffffff;
-	--bg-bubble-out: #d9fdd3;
-	--bg-bubble-in: #ffffff;
-	--bg-day: #ffffff;
-	--bg-modal: #ffffff;
-	--border: #e9edef;
-	--text: #111b21;
-	--text-muted: #667781;
-	--accent: #008069;
-	--accent-hover: #017561;
-	--accent-soft: rgba(0, 128, 105, 0.12);
-	--tick-read: #53bdeb;
-	--warn: #b7791f;
-	--warn-soft: rgba(183, 121, 31, 0.14);
-	--danger: #d93025;
-	--danger-soft: rgba(217, 48, 37, 0.12);
-	--shadow: 0 8px 24px rgba(17, 27, 33, 0.16);
-	--wallpaper-opacity: 0.08;
 }
 
 * {
@@ -141,9 +112,6 @@ button {
 	gap: 10px;
 	flex: none;
 }
-.rail-spacer {
-	flex: 1;
-}
 .acct {
 	position: relative;
 	width: 42px;
@@ -193,12 +161,6 @@ button {
 	border-color: var(--accent);
 	color: var(--accent);
 }
-.acct.theme-btn {
-	background: var(--bg-panel);
-	font-size: 17px;
-	border: 1px solid var(--border);
-}
-
 .badge {
 	min-width: 19px;
 	height: 19px;
@@ -524,42 +486,23 @@ button {
 	place-items: center;
 	padding: 40px;
 	text-align: center;
-	background: var(--bg-panel);
-	border-bottom: 6px solid var(--accent);
+	background: var(--bg-chat);
 }
 .welcome-card {
 	max-width: 460px;
 }
-.welcome-icon {
-	font-size: 54px;
-	margin-bottom: 12px;
-}
 .welcome-card h1 {
 	margin: 0 0 10px;
-	font-size: 28px;
-	font-weight: 400;
+	font-size: 32px;
+	font-weight: 600;
+	letter-spacing: -1px;
 }
+.welcome-card h1 span { color: var(--accent); }
 .welcome-card p {
 	color: var(--text-muted);
 	line-height: 1.6;
 	margin: 0 0 18px;
 }
-.welcome-pills {
-	display: flex;
-	flex-wrap: wrap;
-	justify-content: center;
-	gap: 8px;
-	margin-bottom: 20px;
-}
-.welcome-pill {
-	font-size: 12px;
-	padding: 5px 11px;
-	border-radius: 999px;
-	background: var(--bg-app);
-	color: var(--text-muted);
-	border: 1px solid var(--border);
-}
-
 .chat-head {
 	padding: 10px 16px;
 	background: var(--bg-panel);
@@ -574,6 +517,9 @@ button {
 	min-width: 0;
 }
 .chat-head .who .name {
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
 	font-weight: 600;
 	font-size: 15.5px;
 }
@@ -582,6 +528,7 @@ button {
 	font-size: 12px;
 }
 .toggles {
+	max-width: 63%;
 	display: flex;
 	gap: 6px;
 	flex-wrap: wrap;
@@ -629,7 +576,6 @@ button {
 	display: none;
 }
 
-/* Subtle WhatsApp-style geometric chat background */
 .messages {
 	flex: 1;
 	overflow-y: auto;
@@ -638,9 +584,6 @@ button {
 	flex-direction: column;
 	gap: 4px;
 	background-color: var(--bg-chat);
-	background-image: radial-gradient(var(--text-muted) 0.75px, transparent 0.75px);
-	background-size: 24px 24px;
-	background-position: 0 0;
 }
 
 .day {
@@ -685,12 +628,6 @@ button {
 	background: transparent;
 	box-shadow: none;
 	padding: 2px;
-}
-.msg.deleted {
-	border: 1px dashed var(--danger);
-}
-.msg.view-once {
-	border: 1px dashed var(--accent);
 }
 .msg .sender {
 	font-size: 12px;
@@ -855,6 +792,8 @@ button {
 	gap: 8px;
 }
 .compose-form textarea {
+	min-width: 0;
+	min-height: 40px;
 	flex: 1;
 	background: var(--bg-input);
 	border: 0;
@@ -1013,6 +952,8 @@ button {
 	padding: 16px;
 }
 .modal {
+	max-height: 94vh;
+	overflow-y: auto;
 	background: var(--bg-modal);
 	border: 1px solid var(--border);
 	border-radius: 14px;
@@ -1125,9 +1066,10 @@ button {
 	opacity: 0.85;
 }
 .msg-reply-btn {
+	padding: 0;
 	position: absolute;
 	top: 4px;
-	right: -30px;
+	right: -24px;
 	width: 24px;
 	height: 24px;
 	border-radius: 50%;
@@ -1142,9 +1084,9 @@ button {
 }
 .msg.me .msg-reply-btn {
 	right: auto;
-	left: -30px;
+	left: -24px;
 }
-.msg-wrap:hover .msg-reply-btn,
+.msg:hover .msg-reply-btn,
 .msg-reply-btn:focus {
 	opacity: 1;
 }
@@ -1234,4 +1176,31 @@ button {
 	place-items: center;
 	z-index: 20;
 	pointer-events: none;
+}
+
+#send-mode {
+	min-height: 38px;
+	white-space: nowrap;
+}
+#send-mode:not(.on) { font-size: 18px; }
+.action-list {
+	display: grid;
+	gap: 4px;
+}
+.action-list button {
+	text-align: left;
+	border: 0;
+	border-radius: 8px;
+	background: transparent;
+	padding: 11px 12px;
+}
+.action-list button:hover { background: var(--bg-active); }
+.action-list .danger { color: var(--danger); }
+.recipients { max-height: 48vh; overflow-y: auto; }
+.recipients small { display: block; color: var(--text-muted); }
+@media (hover: none) {
+	.msg-reply-btn { opacity: 1; }
+}
+@media (max-width: 1250px) {
+	#panel { position: fixed; inset: 0 0 0 auto; z-index: 10; box-shadow: var(--shadow); }
 }

@@ -1,7 +1,7 @@
 {
   "name": "study-whatsapp",
-  "version": "2.0.2",
-  "description": "Study-mode WhatsApp client for Browser & Desktop (Electron)",
+  "version": "2.1.0",
+  "description": "WhatsApp X for Windows and browsers",
   "scripts": {
     "start": "tsx src/cli.ts",
     "cli": "tsx src/cli.ts",
@@ -33,7 +33,7 @@
   "main": "dist/main.js",
   "build": {
     "appId": "com.adityajha.studywhatsapp",
-    "productName": "Study WhatsApp",
+    "productName": "WhatsApp X",
     "directories": {
       "output": "release"
     },
@@ -45,7 +45,7 @@
     "asar": true,
     "win": {
       "target": "nsis",
-      "artifactName": "Study-WhatsApp-Setup-${version}-${arch}.${ext}"
+      "artifactName": "WhatsApp-X-Setup-${version}-${arch}.${ext}"
     },
     "nsis": {
       "oneClick": false,

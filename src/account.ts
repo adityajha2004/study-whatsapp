@@ -4,6 +4,9 @@ import { EventEmitter } from 'node:events'
 import pino from 'pino'
 import makeWASocket, {
 	ALL_WA_PATCH_NAMES,
+	WAMessageStubType,
+	type BaileysEventMap,
+	type AnyMessageContent,
 	Browsers,
 	DisconnectReason,
 	downloadContentFromMessage,
@@ -30,6 +33,7 @@ export interface StoredMedia {
 	originalName?: string
 	size?: number
 	ptt?: boolean
+	previewOnly?: boolean
 }
 
 export interface QuotedInfo {
@@ -56,6 +60,14 @@ export interface StoredMessage {
 	/** The cached file was deleted to stay under the media disk quota. */
 	mediaRemoved?: boolean
 	isViewOnce?: boolean
+	previewOnly?: boolean
+	unavailable?: boolean
+	unsupported?: boolean
+	forwardBody?: WAMessage['message']
+	business?: boolean
+	deleteOnRead?: boolean
+	expiresAt?: number
+	revokeOnExpiry?: boolean
 	isDeleted?: boolean
 	deletedAt?: number
 	/** Map of normalized sender JID -> emoji reaction string. */
@@ -72,6 +84,7 @@ export interface ContactInfo {
 	name?: string
 	/** Name the person set for themselves. */
 	notify?: string
+	verifiedName?: string
 	/** True if this contact appeared in synced chat history or exchanged messages. */
 	hasChatHistory?: boolean
 }
@@ -165,7 +178,13 @@ export class Account extends EventEmitter {
 	private mediaPruneTimer?: NodeJS.Timeout
 	private logDest?: ReturnType<typeof pino.destination>
 	private logRotateTimer?: NodeJS.Timeout
-	private readonly incomingByChat = new Map<string, Promise<void>>()
+	private readonly temporary = new Map<string, StoredMessage>()
+	private readonly expired = new Set<string>()
+	private readonly sendRules = new Map<string, { chat: string; minutes: number; deleteOnRead: boolean; status?: number }>()
+	private expiryTimer?: NodeJS.Timeout
+	private pendingRevokes = Promise.resolve()
+	private readonly deleted = new Map<string, number>()
+	private readonly incomingByChat = new Map<string, Promise<unknown>>()
 
 	constructor(
 		readonly id: string,
@@ -217,6 +236,7 @@ export class Account extends EventEmitter {
 			}
 		} catch {}
 
+		for (const { chat, id } of this.log.read('expired')) this.expired.add(this.canonicalJid(chat) + '|' + id)
 		const reads = new Set(this.log.read<{ ids: string[] }>('local-reads').flatMap(r => r.ids ?? []))
 		const released = new Set(this.log.read<{ ids: string[] }>('released').flatMap(r => r.ids ?? []))
 		const load = (stream: 'messages' | 'held') => {
@@ -231,6 +251,17 @@ export class Account extends EventEmitter {
 		}
 		load('messages')
 		load('held')
+		const temporaryFile = path.join(this.dir, 'temporary.json')
+		if (fs.existsSync(temporaryFile)) {
+			for (const { m, held } of JSON.parse(fs.readFileSync(temporaryFile, 'utf8'))) {
+				m.chat = this.canonicalJid(m.chat)
+				m.readLocally ||= reads.has(m.id)
+				const key = m.chat + '|' + m.id
+				if (this.expired.has(key)) continue
+				this.temporary.set(key, m)
+				this.insert(held && !released.has(m.id) ? this.held : this.messages, m)
+			}
+		}
 
 		// Replay outgoing receipt statuses so blue ticks survive restarts.
 		const rank: Record<string, number> = { sent: 1, delivered: 2, read: 3, played: 4 }
@@ -246,8 +277,9 @@ export class Account extends EventEmitter {
 		// Replay anti-delete markers.
 		for (const d of this.log.read<{ chat?: string; messageId?: string; deletedAt?: number }>('deletes')) {
 			if (!d.messageId) continue
+			if (d.chat) this.deleted.set(this.canonicalJid(d.chat) + '|' + d.messageId, d.deletedAt ?? Date.now())
 			const msg = this.findMessageById(d.messageId, d.chat)
-			if (msg) {
+			if (msg && (!d.chat || msg.chat === this.canonicalJid(d.chat))) {
 				msg.isDeleted = true
 				msg.deletedAt = d.deletedAt ?? Date.now()
 			}
@@ -266,6 +298,7 @@ export class Account extends EventEmitter {
 		// Replay media evicted by the disk quota, so those messages don't point at missing files.
 		const evicted = new Set(this.log.read<{ fileNames?: string[] }>('media-evicted').flatMap(r => r.fileNames ?? []))
 		if (evicted.size) this.markMediaRemoved(evicted)
+		this.scheduleExpiry()
 	}
 
 	/** Merge contacts from history sync, settings sync or live updates. */
@@ -277,16 +310,16 @@ export class Account extends EventEmitter {
 			if (isJidGroup(id) || id.endsWith('@broadcast') || id.endsWith('@newsletter')) continue
 			const lid = c.lid ? jidNormalizedUser(c.lid) : isLidUser(id) ? id : undefined
 			const pnJid = c.phoneNumber ? jidNormalizedUser(c.phoneNumber) : id.endsWith('@s.whatsapp.net') ? id : lid && this.lidToPn.get(lid)
-			if (lid && pnJid) this.lidToPn.set(lid, pnJid)
+			if (lid && pnJid) this.mapIdentity(lid, pnJid, false)
 			const key = pnJid ?? id
-			const prev = this.contacts.get(key) ?? (lid ? this.contacts.get(lid) : undefined)
-			if (prev && prev.jid !== key) this.contacts.delete(prev.jid)
+			const prev = this.contacts.get(key)
 			const next: ContactInfo = {
 				jid: key,
 				lid: lid ?? prev?.lid,
 				phone: pnJid?.split('@')[0] ?? prev?.phone,
 				name: c.name || prev?.name,
 				notify: c.notify || c.verifiedName || prev?.notify,
+				verifiedName: c.verifiedName || prev?.verifiedName,
 				hasChatHistory: markChatHistory || prev?.hasChatHistory || undefined
 			}
 			if (JSON.stringify(prev) === JSON.stringify(next)) continue
@@ -419,6 +452,7 @@ export class Account extends EventEmitter {
 
 		this.stopped = false
 		this.cachedReadReceiptsPrivacy = undefined
+		this.scheduleExpiry()
 		this.state = 'connecting'
 
 		let auth: Awaited<ReturnType<typeof useMultiFileAuthState>>
@@ -478,6 +512,7 @@ export class Account extends EventEmitter {
 			}
 			if (connection === 'open') {
 				this.state = 'open'
+				this.scheduleExpiry()
 				this.retry = 0
 				this.emit('status', `connected as ${sock.user?.id}`)
 				// First time connected with no groups cached yet: fetch participating groups once.
@@ -524,50 +559,10 @@ export class Account extends EventEmitter {
 		sock.ev.on('contacts.update', contacts => this.upsertContacts(contacts))
 
 		// Sent right after linking: sync contacts with chat history & participating groups.
-		sock.ev.on('messaging-history.set', async ({ chats, contacts, messages, lidPnMappings }) => {
-			for (const m of lidPnMappings ?? []) {
-				if (m.lid && m.pn) this.lidToPn.set(jidNormalizedUser(m.lid), jidNormalizedUser(m.pn))
-			}
-			this.upsertContacts(contacts)
-
-			const historyContacts: Partial<Contact>[] = []
-			for (const c of chats) {
-				if (!c.id) continue
-				const jid = this.canonicalJid(c.id)
-				if (jid === 'status@broadcast' || jid.endsWith('@broadcast') || jid.endsWith('@newsletter')) continue
-				const isGroup = !!isJidGroup(jid)
-				const ts = Number(c.conversationTimestamp ?? 0)
-				if (c.name) this.setName(jid, c.name)
-				this.touchChat(jid, isGroup, ts)
-				if (isGroup) {
-					if (!this.groups.has(jid)) {
-						this.groups.set(jid, { jid, subject: c.name || jid.split('@')[0], participantCount: 0 })
-					}
-				} else {
-					historyContacts.push({ id: jid, name: c.name ?? undefined })
-				}
-			}
-			if (historyContacts.length) this.upsertContacts(historyContacts, true)
-
-			// Only load old chat messages if explicitly enabled; default keeps only contacts & groups.
-			let importedMessages = 0
-			if (this.policy.syncHistoryMessages) {
-				for (const m of messages) {
-					await this.queueMessage(m, false, true)
-					importedMessages++
-				}
-				for (const c of chats) {
-					const n = c.unreadCount ?? 0
-					const canon = c.id ? this.canonicalJid(c.id) : ''
-					const list = canon ? this.messages.get(canon) : undefined
-					if (!list || n <= 0) continue
-					list.filter(m => !m.fromMe).slice(-n).forEach(m => (m.readLocally = false))
-					this.emit('chat-updated', canon)
-				}
-			}
-			this.saveSoon()
-			this.emit('history', { chats: chats.length, contacts: this.contacts.size, groups: this.groups.size, messages: importedMessages })
-			this.emit('chat-updated', '')
+		sock.ev.on('lid-mapping.update', ({ lid, pn }) => this.mapIdentity(jidNormalizedUser(lid), jidNormalizedUser(pn)))
+		const linkedAt = Math.floor(Date.now() / 1000)
+		sock.ev.on('messaging-history.set', batch => {
+			void this.importHistory(batch, linkedAt).catch(e => this.emit('status', 'History sync failed: ' + e))
 		})
 
 		sock.ev.on('chats.upsert', chats => {
@@ -612,6 +607,10 @@ export class Account extends EventEmitter {
 		// Incoming receipts for messages you sent (1:1): status 3 delivered, 4 read, 5 played.
 		sock.ev.on('messages.update', updates => {
 			for (const { key, update } of updates) {
+				if (update.messageStubType === WAMessageStubType.REVOKE && key.id && key.remoteJid) {
+					this.markDeleted(key.remoteJid, key.id)
+					continue
+				}
 				if (!key.fromMe || update.status == null || update.status < 2) continue
 				this.setStatus(key, update.status)
 				if (update.status < 3) continue
@@ -651,19 +650,98 @@ export class Account extends EventEmitter {
 		})
 	}
 
+	private async importHistory({ chats, contacts, messages, lidPnMappings }: BaileysEventMap['messaging-history.set'], linkedAt: number) {
+		for (const m of lidPnMappings ?? []) {
+			if (m.lid && m.pn) this.mapIdentity(jidNormalizedUser(m.lid), jidNormalizedUser(m.pn), false)
+		}
+		this.upsertContacts(contacts)
+
+		const historyContacts: Partial<Contact>[] = []
+		for (const c of chats) {
+			if (!c.id) continue
+			const jid = this.canonicalJid(c.id)
+			if (jid === 'status@broadcast' || jid.endsWith('@broadcast') || jid.endsWith('@newsletter')) continue
+			const isGroup = !!isJidGroup(jid)
+			const ts = Number(c.conversationTimestamp ?? 0)
+			if (c.name) this.setName(jid, c.name)
+			this.touchChat(jid, isGroup, ts)
+			if (isGroup) {
+				if (!this.groups.has(jid)) {
+					this.groups.set(jid, { jid, subject: c.name || jid.split('@')[0], participantCount: 0 })
+				}
+			} else {
+				historyContacts.push({ id: jid, name: c.name ?? undefined })
+			}
+		}
+		if (historyContacts.length) this.upsertContacts(historyContacts, true)
+
+		// Baileys delivers newest first. Process originals before their revokes and reactions.
+		const recent = messages.filter(m => Number(m.messageTimestamp) >= linkedAt - 3600)
+			.reverse().sort((a, b) => Number(a.messageTimestamp) - Number(b.messageTimestamp))
+		const unread = new Map(chats.filter(c => c.id).map(c => [this.canonicalJid(c.id!), c.unreadCount ?? 0]))
+		const unreadIds = new Set<WAMessage>()
+		for (let i = recent.length - 1; i >= 0; i--) {
+			const m = recent[i]
+			if (m.key.fromMe || !m.key.remoteJid || !m.message || m.message.protocolMessage || m.message.reactionMessage) continue
+			const jid = this.canonicalJid(m.key.remoteJid)
+			const n = unread.get(jid) ?? 0
+			if (n > 0) {
+				unreadIds.add(m)
+				unread.set(jid, n - 1)
+			}
+		}
+		let imported = 0
+		for (const m of recent) {
+			try {
+				if (await this.queueMessage(m, false, true, unreadIds.has(m))) imported++
+			} catch (e) {
+				this.emit('status', 'History message failed: ' + e)
+			}
+		}
+		this.saveSoon()
+		this.emit('history', { chats: chats.length, contacts: this.contacts.size, groups: this.groups.size, messages: imported })
+		this.emit('chat-updated', '')
+	}
+
+	private markDeleted(raw: string, id: string) {
+		const chat = this.canonicalJid(raw)
+		const key = chat + '|' + id
+		if (this.deleted.has(key)) return
+		const deletedAt = Date.now()
+		this.deleted.set(key, deletedAt)
+		this.log.append('deletes', { chat, messageId: id, deletedAt })
+		const target = this.messages.get(chat)?.find(m => m.id === id) ?? this.held.get(chat)?.find(m => m.id === id)
+		if (target) {
+			target.isDeleted = true
+			target.deletedAt = deletedAt
+			this.retryMessages.delete(id)
+			if (target.fromMe && this.temporary.has(key)) {
+				target.expiresAt = deletedAt
+				this.scheduleExpiry()
+			}
+			this.emit('chat-updated', chat)
+		}
+	}
+
 	private setStatus(key: WAMessageKey, status: number) {
 		const names = ['sent', 'sent', 'sent', 'delivered', 'read', 'played'] as const
 		const m = key.id ? this.findMessageById(key.id, key.remoteJid) : undefined
-		if (!m) return
+		if (!m && key.id) {
+			const pending = this.sendRules.get(key.id)
+			if (pending && key.remoteJid && pending.chat === this.canonicalJid(key.remoteJid)) pending.status = Math.max(status, pending.status ?? 0)
+		}
+		if (!m || !m.fromMe || !key.remoteJid || m.chat !== this.canonicalJid(key.remoteJid)) return
 		const next = names[Math.min(status, 5)]
 		if (names.indexOf(next) > names.indexOf(m.status ?? 'sent') || !m.status) {
 			m.status = next
+			if (m.deleteOnRead && status >= 4) this.scheduleExpiry()
 			this.emit('chat-updated', m.chat)
 		}
 	}
 
 	async disconnect() {
 		this.stopped = true
+		clearTimeout(this.expiryTimer)
 		clearTimeout(this.reconnectTimer)
 		this.reconnectTimer = undefined
 		clearTimeout(this.mediaPruneTimer)
@@ -695,6 +773,8 @@ export class Account extends EventEmitter {
 	/** Keep exact outgoing content available for Baileys Signal decryption retries. */
 	private rememberRetryMessage(m: WAMessage) {
 		if (!m.key.fromMe || !m.key.id || !m.key.remoteJid || !m.message) return
+		const key = this.canonicalJid(m.key.remoteJid) + '|' + m.key.id
+		if (this.expired.has(key) || this.deleted.has(key)) return
 		this.retryMessages.delete(m.key.id)
 		this.retryMessages.set(m.key.id, { chat: this.canonicalJid(m.key.remoteJid), message: m.message })
 		if (this.retryMessages.size > 1000) this.retryMessages.delete(this.retryMessages.keys().next().value!)
@@ -703,12 +783,16 @@ export class Account extends EventEmitter {
 	/** Return original content, or a persisted fallback only for plain outgoing text. */
 	lookupMessageForRetry(key: WAMessageKey) {
 		if (!key.id) return undefined
+		if (key.remoteJid) {
+			const id = this.canonicalJid(key.remoteJid) + '|' + key.id
+			if (this.expired.has(id) || this.deleted.has(id)) return undefined
+		}
 		const cached = this.retryMessages.get(key.id)
 		if (cached && (!key.remoteJid || cached.chat === this.canonicalJid(key.remoteJid))) return cached.message
 		// The fallback search spans every chat, so only answer for the chat the retry came from.
 		if (!key.remoteJid) return undefined
 		const m = this.findMessageById(key.id, key.remoteJid)
-		return m?.fromMe && m.retryTextOnly && m.chat === this.canonicalJid(key.remoteJid) ? { conversation: m.text } : undefined
+		return m?.fromMe && !m.isDeleted && m.retryTextOnly && m.chat === this.canonicalJid(key.remoteJid) ? { conversation: m.text } : undefined
 	}
 
 	/** Evict oldest cached media files when media/ exceeds the per-account disk quota. */
@@ -798,6 +882,33 @@ export class Account extends EventEmitter {
 
 	private readonly lidToPn = new Map<string, string>()
 
+	private mapIdentity(lid: string, pn: string, refresh = true) {
+		if (!isLidUser(lid) || !pn.endsWith('@s.whatsapp.net') || this.lidToPn.get(lid) === pn) return
+		this.lidToPn.set(lid, pn)
+		const old = this.contacts.get(lid)
+		const known = this.contacts.get(pn)
+		this.contacts.delete(lid)
+		this.contacts.set(pn, { ...old, ...known, name: known?.name || old?.name, jid: pn, lid, phone: pn.split('@')[0] })
+		if (this.knownContacts.has(lid)) this.knownContacts.add(pn)
+		const name = this.chatNames.get(lid)
+		if (name && !this.chatNames.has(pn)) this.setName(pn, name)
+		const meta = this.knownChats.get(lid)
+		this.knownChats.delete(lid)
+		if (meta) this.touchChat(pn, false, meta.lastTs)
+		for (const bucket of [this.messages, this.held]) {
+			const list = bucket.get(lid)
+			if (!list) continue
+			bucket.delete(lid)
+			for (const m of list) {
+				if (this.temporary.delete(lid + '|' + m.id)) this.temporary.set(pn + '|' + m.id, m)
+				m.chat = pn
+				this.insert(bucket, m)
+			}
+		}
+		this.saveSoon()
+		if (refresh) this.emit('contacts-updated')
+	}
+
 	/** Map LID -> PN JID when known, always normalizing device suffixes. */
 	canonicalJid(jid: string): string {
 		const n = jidNormalizedUser(jid)
@@ -822,7 +933,7 @@ export class Account extends EventEmitter {
 		const given = jids.filter((j): j is string => !!j).map(j => jidNormalizedUser(j))
 		const lid = given.find(j => isLidUser(j))
 		const pnGiven = given.find(j => j.endsWith('@s.whatsapp.net'))
-		if (lid && pnGiven) this.lidToPn.set(lid, pnGiven)
+		if (lid && pnGiven) this.mapIdentity(lid, pnGiven)
 		for (const j of jids) {
 			if (!j) continue
 			const n = jidNormalizedUser(j)
@@ -836,15 +947,15 @@ export class Account extends EventEmitter {
 					if (pn) {
 						const norm = jidNormalizedUser(pn)
 						out.add(norm)
-						this.lidToPn.set(n, norm)
+						this.mapIdentity(n, norm)
 					}
 				}
 			} else if (n.endsWith('@s.whatsapp.net')) {
-				const lidMapped = await this.sock?.signalRepository.lidMapping.getLIDForPN(n).catch(() => null)
+				const lidMapped = this.contacts.get(n)?.lid ?? await this.sock?.signalRepository.lidMapping.getLIDForPN(n, { useUSync: false }).catch(() => null)
 				if (lidMapped) {
 					const norm = jidNormalizedUser(lidMapped)
 					out.add(norm)
-					this.lidToPn.set(norm, n)
+					this.mapIdentity(norm, n)
 				}
 			}
 		}
@@ -926,7 +1037,7 @@ export class Account extends EventEmitter {
 	async markRead(chat: string): Promise<{ local: number; receiptSent: boolean }> {
 		const canon = this.canonicalJid(chat)
 		const list = this.messages.get(canon) ?? []
-		const unread = list.filter(m => !m.fromMe && !m.readLocally)
+		const unread = list.filter(m => !m.fromMe && !m.readLocally && this.visible(m))
 		unread.forEach(m => (m.readLocally = true))
 		if (!unread.length) return { local: 0, receiptSent: false }
 		this.log.append('local-reads', { chat: canon, ids: unread.map(m => m.id) })
@@ -938,6 +1049,112 @@ export class Account extends EventEmitter {
 		return { local: unread.length, receiptSent: allowed }
 	}
 
+	listed(list: string[], chat: string) {
+		return list.some(j => this.canonicalJid(j) === chat)
+	}
+
+	visible(m: StoredMessage) {
+		if (m.fromMe) return !m.isDeleted
+		if (!this.policy.hidePromotions || isJidGroup(m.chat)) return true
+		const contact = this.contacts.get(m.chat)
+		const brand = [m.pushName, contact?.verifiedName, contact?.notify, this.chatNames.get(m.chat)]
+			.some(n => n && /^(?:reliance\s*)?(?:jio(?:mart|fiber|airfiber|care|digital)?|lenskart)(?:\b|_)/i.test(n))
+		if (!brand && !contact?.verifiedName && !m.business) return true
+		if (/\b(?:otp|verification code|order (?:id|number|confirmed|shipped)|out for delivery|delivered|payment received|transaction|receipt|refund|appointment|recharge successful)\b/i.test(m.text)) return true
+		return !brand && !/(?:\b(?:offer|sale|discount|coupon|cashback|shop now|buy now|deal|promo code|unsubscribe)\b|%\s*off)/i.test(m.text)
+	}
+
+	timerMinutes(chat: string, ts = Date.now()) {
+		const rules = this.policy.timers[chat] ?? this.policy.timers[this.contacts.get(chat)?.lid ?? '']
+		if (rules) for (let i = rules.length - 1; i >= 0; i--) {
+			if (rules[i].since <= ts) return rules[i].minutes
+		}
+		return 0
+	}
+
+	private saveTemporary() {
+		writeJsonAtomic(path.join(this.dir, 'temporary.json'), [...this.temporary.values()].map(m => ({
+			m, held: !!this.held.get(m.chat)?.includes(m)
+		})))
+	}
+
+	private scheduleExpiry() {
+		clearTimeout(this.expiryTimer)
+		const now = Date.now()
+		let next = Infinity
+		let changed = false
+		for (const [key, m] of this.temporary) {
+			const read = m.deleteOnRead && (m.status === 'read' || m.status === 'played')
+			const deadline = read ? now : m.expiresAt ?? Infinity
+			if (deadline > now) {
+				next = Math.min(next, deadline)
+				continue
+			}
+			const revoke = !m.isDeleted && m.fromMe && (read || m.revokeOnExpiry)
+			if (revoke && this.state === 'open' && this.sock) {
+				const sock = this.sock
+				this.pendingRevokes = this.pendingRevokes.then(async () => {
+					if (this.sock !== sock || this.state !== 'open') throw new Error('Disconnected before deletion.')
+					await sock.sendMessage(m.chat, { delete: m.key })
+				}).catch(e => { this.emit('status', 'Timed deletion failed: ' + e) })
+			} else if (revoke) {
+				this.emit('status', 'Expired locally while offline. The recipient may still have a copy.')
+			}
+			this.log.append('expired', { chat: m.chat, id: m.id })
+			this.expired.add(key)
+			this.temporary.delete(key)
+			this.retryMessages.delete(m.id)
+			for (const bucket of [this.messages, this.held]) {
+				const list = bucket.get(m.chat)
+				const index = list?.indexOf(m) ?? -1
+				if (list && index >= 0) list.splice(index, 1)
+			}
+			if (m.media) void fs.promises.rm(path.join(this.mediaDir, path.basename(m.media.fileName)), { force: true })
+				.catch(e => this.emit('status', 'Expired file cleanup failed: ' + e))
+			this.emit('chat-updated', m.chat)
+			changed = true
+		}
+		if (changed) this.saveTemporary()
+		if (Number.isFinite(next)) {
+			this.expiryTimer = setTimeout(() => this.scheduleExpiry(), Math.min(next - now, 2_147_483_647))
+			this.expiryTimer.unref()
+		}
+	}
+
+	private prepareSend(id: string, chat: string, deleteOnRead = false) {
+		const minutes = this.timerMinutes(chat)
+		if (!minutes && !deleteOnRead) return
+		this.sendRules.set(id, { chat, minutes, deleteOnRead })
+	}
+
+	async deleteMessage(raw: string, id: string) {
+		if (!this.sock || this.state !== 'open') throw new Error('Connect before deleting a message.')
+		const chat = this.canonicalJid(raw)
+		const m = this.messages.get(chat)?.find(m => m.id === id)
+		if (!m?.fromMe || !m.key?.fromMe || m.isDeleted) throw new Error('Only your own available messages can be deleted.')
+		await this.sock.sendMessage(chat, { delete: m.key })
+		this.markDeleted(chat, id)
+	}
+
+	async forward(raw: string, id: string, destination: string) {
+		const m = this.messages.get(this.canonicalJid(raw))?.find(m => m.id === id)
+		if (!m || !this.visible(m) || m.mediaRemoved || m.previewOnly || m.unavailable) throw new Error('Original message unavailable.')
+		if (!/^\d+(?:-\d+)?@(?:s\.whatsapp\.net|lid|g\.us)$/.test(destination)) throw new Error('Select a chat or enter a full phone number.')
+		if (!m.media) {
+			if (m.forwardBody) {
+				return this.sendContent(destination, { forward: { key: m.key, message: m.forwardBody }, force: true })
+			}
+			if (m.unsupported) throw new Error('This message type cannot be forwarded.')
+			return this.sendText(destination, m.text, undefined, true)
+		}
+		const media = m.media
+		const bytes = await fs.promises.readFile(path.join(this.mediaDir, path.basename(media.fileName)))
+		await this.sendMedia(destination, bytes, {
+			fileName: media.originalName ?? media.fileName, mimetype: media.mimetype, forward: media,
+			caption: MEDIA_PLACEHOLDERS.has(m.text) || m.text === media.originalName ? undefined : m.text
+		})
+	}
+
 	// ---------- messages, media, anti-delete & view-once ----------
 
 	private async downloadIncomingMedia(m: WAMessage, unwrapped: any, msgId: string): Promise<StoredMedia | undefined> {
@@ -945,6 +1162,7 @@ export class Account extends EventEmitter {
 		if (!spec) return undefined
 		if (spec.size && spec.size > MAX_MEDIA_BYTES) return undefined
 
+		let previewOnly = false
 		let buf: Buffer | undefined
 		let kind = spec.kind
 		let mimetype = spec.mimetype
@@ -989,6 +1207,7 @@ export class Account extends EventEmitter {
 		if (!buf && kind === 'image' && mediaObj?.jpegThumbnail?.length) {
 			buf = Buffer.from(mediaObj.jpegThumbnail)
 			mimetype = 'image/jpeg'
+			previewOnly = true
 		}
 
 		if (!buf?.length || buf.length > MAX_MEDIA_BYTES) return undefined
@@ -1004,14 +1223,17 @@ export class Account extends EventEmitter {
 			mimetype,
 			originalName: spec.originalName,
 			size: buf.length,
+			previewOnly,
 			ptt: spec.ptt
 		}
 	}
 
-	private queueMessage(m: WAMessage, live: boolean, fromHistory = false): Promise<void> {
-		const chat = m.key.remoteJid ? this.canonicalJid(m.key.remoteJid) : ''
+	private queueMessage(m: WAMessage, live: boolean, fromHistory = false, unread = false) {
+		const raw = m.key.remoteJid
+		if (raw && isLidUser(raw) && m.key.remoteJidAlt) this.mapIdentity(jidNormalizedUser(raw), jidNormalizedUser(m.key.remoteJidAlt))
+		const chat = raw ? this.canonicalJid(raw) : ''
 		const previous = this.incomingByChat.get(chat) ?? Promise.resolve()
-		const next = previous.catch(() => {}).then(() => this.onMessage(m, live, fromHistory))
+		const next = previous.catch(() => {}).then(() => this.onMessage(m, live, fromHistory, unread))
 		this.incomingByChat.set(chat, next)
 		void next.finally(() => {
 			if (this.incomingByChat.get(chat) === next) this.incomingByChat.delete(chat)
@@ -1019,25 +1241,24 @@ export class Account extends EventEmitter {
 		return next
 	}
 
-	private async onMessage(m: WAMessage, live: boolean, fromHistory = false) {
+	private async onMessage(m: WAMessage, live: boolean, fromHistory = false, unread = false) {
 		const rawChat = m.key.remoteJid
-		if (!rawChat || rawChat === 'status@broadcast' || !m.message) return
+		if (!rawChat || !m.key.id || rawChat.endsWith('@broadcast') || rawChat.endsWith('@newsletter')) return
+		if (m.messageStubType === WAMessageStubType.REVOKE) {
+			this.markDeleted(rawChat, m.key.id)
+			if (!m.message) return
+		}
+		if (!m.message) return
 
 		// Resolve LID <-> PN mapping up front so chats never fragment.
 		const ids = await this.identities(rawChat, m.key.remoteJidAlt)
-		const chat = this.canonicalJid(rawChat)
+		let chat = this.canonicalJid(rawChat)
 
 		// 1) Anti-delete: intercept REVOKE protocol messages (type 0) and keep original text + media.
 		const protoMsg = m.message.protocolMessage
 		if (protoMsg) {
 			if (protoMsg.type === 0 && protoMsg.key?.id) {
-				const target = this.findMessageById(protoMsg.key.id, chat)
-				if (target && !target.isDeleted) {
-					target.isDeleted = true
-					target.deletedAt = Date.now()
-					this.log.append('deletes', { chat: target.chat, messageId: target.id, deletedAt: target.deletedAt })
-					this.emit('chat-updated', target.chat)
-				}
+				this.markDeleted(chat, protoMsg.key.id)
 			}
 			return
 		}
@@ -1063,28 +1284,49 @@ export class Account extends EventEmitter {
 
 		const { inner, isViewOnce } = unwrapMessage(m.message)
 		const msgId = m.key.id!
+		let messageKey = chat + '|' + msgId
+		if (this.expired.has(messageKey) || this.expired.has(jidNormalizedUser(rawChat) + '|' + msgId)) return
+		const ts = Number(m.messageTimestamp) || Math.floor(Date.now() / 1000)
+		const pending = m.key.fromMe ? this.sendRules.get(msgId) : undefined
+		const rule = pending?.chat === chat ? pending : undefined
+		const minutes = rule?.minutes ?? this.timerMinutes(chat, ts * 1000)
+		const expiresAt = minutes ? ts * 1000 + Math.round(minutes * 60_000) : undefined
+		if (expiresAt && expiresAt <= Date.now() && !rule) return
 		// Replays after a reconnect would be dropped by insert() anyway: skip them before downloading media.
 		if ([this.messages, this.held].some(b => b.get(chat)?.some(x => x.id === msgId))) return
 		// Cache new live outgoing content for decryption retries. Protocol stanzas and reactions returned
 		// above; replays were just skipped; history imports would only push out recent sends.
-		if (!fromHistory) this.rememberRetryMessage(m)
+		if (!fromHistory && !this.deleted.has(messageKey)) this.rememberRetryMessage(m)
 
 		// Reuse pre-cached outgoing media if we just sent it; otherwise download incoming media.
-		const preCached = this.pendingSentMedia.get(msgId)
+		const preCached = m.key.fromMe ? this.pendingSentMedia.get(msgId) : undefined
 		if (preCached) this.pendingSentMedia.delete(msgId)
 		const media = preCached ?? (await this.downloadIncomingMedia(m, inner, msgId))
+		// A contact mapping can arrive while the media download is in progress.
+		chat = this.canonicalJid(chat)
+		messageKey = chat + '|' + msgId
 		const quoted = this.extractQuoted(inner, chat)
 
+		const forwardType = ['contactMessage', 'contactsArrayMessage', 'locationMessage'].find(k => inner[k])
+		const deletedAt = this.deleted.get(messageKey) ?? this.deleted.get(jidNormalizedUser(rawChat) + '|' + msgId)
 		const stored: StoredMessage = {
+			...(deletedAt ? { isDeleted: true, deletedAt } : {}),
+			...(media?.previewOnly ? { previewOnly: true } : {}),
+			...(!media && (extractMediaSpec(inner) || isViewOnce && !inner.conversation && !inner.extendedTextMessage) ? { unavailable: true } : {}),
 			id: msgId,
 			chat,
 			sender: m.key.fromMe ? 'me' : this.canonicalJid(m.key.participant ?? chat),
 			fromMe: !!m.key.fromMe,
 			pushName: m.pushName ?? undefined,
 			text: messageText(m, inner),
-			ts: Number(m.messageTimestamp ?? Math.floor(Date.now() / 1000)),
+			ts,
+			...(expiresAt ? { expiresAt, revokeOnExpiry: !!rule } : {}),
+			...(rule?.deleteOnRead ? { deleteOnRead: true } : {}),
+			...(m.verifiedBizName || inner.templateMessage || inner.buttonsMessage || inner.interactiveMessage ? { business: true } : {}),
+			...(forwardType ? { forwardBody: { [forwardType]: inner[forwardType] } } : {}),
+			...(!media && !forwardType && inner.conversation == null && !inner.extendedTextMessage ? { unsupported: true } : {}),
 			key: m.key,
-			readLocally: !!m.key.fromMe || fromHistory,
+			readLocally: !!m.key.fromMe || (fromHistory && !unread),
 			status: m.key.fromMe ? 'sent' : undefined,
 			...(m.key.fromMe && typeof m.message.conversation === 'string' ? { retryTextOnly: true } : {}),
 			...(media ? { media } : {}),
@@ -1099,9 +1341,19 @@ export class Account extends EventEmitter {
 		const isHeld = this.policy.studyMode && !stored.fromMe && this.matches(ids, this.policy.holdChats)
 		if (!this.insert(isHeld ? this.held : this.messages, stored)) return
 
-		this.log.append(isHeld ? 'held' : 'messages', stored)
+		if (rule) this.sendRules.delete(msgId)
+		if (expiresAt || rule?.deleteOnRead) {
+			this.temporary.set(messageKey, stored)
+			if (rule?.status) this.setStatus(m.key, rule.status)
+			this.saveTemporary()
+			this.scheduleExpiry()
+			if (!this.temporary.has(messageKey)) return
+		} else {
+			this.log.append(isHeld ? 'held' : 'messages', stored)
+		}
 		if (!isHeld) this.emit('chat-updated', chat)
-		if (live && !stored.fromMe) this.emit(isHeld ? 'held' : 'message', stored)
+		if (live && !stored.fromMe && this.visible(stored)) this.emit(isHeld ? 'held' : 'message', stored)
+		return true
 	}
 
 	private extractQuoted(inner: any, chat: string): QuotedInfo | undefined {
@@ -1115,6 +1367,7 @@ export class Account extends EventEmitter {
 		if (!ctx?.stanzaId || !ctx?.quotedMessage) return undefined
 		const participant = ctx.participant ? this.canonicalJid(ctx.participant) : undefined
 		const existing = this.findMessageById(ctx.stanzaId, chat)
+		if (existing?.expiresAt || existing?.deleteOnRead || this.expired.has(chat + '|' + ctx.stanzaId)) return undefined
 		const senderName = participant
 			? this.isMe(participant)
 				? 'You'
@@ -1132,7 +1385,7 @@ export class Account extends EventEmitter {
 		if (!replyToId) return undefined
 		const target = this.findMessageById(replyToId, chat)
 		// Don't silently send an unquoted message when the UI shows it as a reply.
-		if (!target?.key) throw new Error('The message you are replying to is no longer available. Cancel the reply and try again.')
+		if (!target?.key || target.chat !== chat) throw new Error('The message you are replying to is no longer available. Cancel the reply and try again.')
 		return {
 			quoted: {
 				key: target.key,
@@ -1141,19 +1394,30 @@ export class Account extends EventEmitter {
 		}
 	}
 
-	async sendText(chat: string, text: string, replyToId?: string) {
-		if (!this.sock || this.state !== 'open') throw new Error(`${this.id} is not connected.`)
+	async sendText(chat: string, text: string, replyToId?: string, forward = false) {
 		if (!text.trim()) return
+		const content = forward ? { text, contextInfo: { isForwarded: true, forwardingScore: 1 } } : { text }
+		return this.sendContent(chat, content, replyToId)
+	}
+
+	private async sendContent(chat: string, content: AnyMessageContent, replyToId?: string) {
+		if (!this.sock || this.state !== 'open') throw new Error(this.id + ' is not connected.')
 		const canon = this.canonicalJid(chat)
 		const opts = this.buildQuotedOption(canon, replyToId)
-		const sent = await this.sock.sendMessage(canon, { text }, opts)
-		if (sent) this.rememberRetryMessage(sent)
+		const messageId = generateMessageIDV2(this.sock.user?.id)
+		this.prepareSend(messageId, canon)
+		try {
+			const sent = await this.sock.sendMessage(canon, content, { ...opts, messageId })
+			if (sent) this.rememberRetryMessage(sent)
+		} finally {
+			if (this.sendRules.has(messageId)) setTimeout(() => this.sendRules.delete(messageId), 60_000).unref()
+		}
 	}
 
 	async sendMedia(
 		chat: string,
 		buffer: Buffer,
-		opts: { fileName: string; mimetype: string; caption?: string; replyToId?: string }
+		opts: { fileName: string; mimetype: string; caption?: string; replyToId?: string; viewOnce?: boolean; deleteOnRead?: boolean; forward?: StoredMedia }
 	) {
 		if (!this.sock || this.state !== 'open') throw new Error(`${this.id} is not connected.`)
 		if (!buffer.length) throw new Error('File is empty.')
@@ -1168,7 +1432,13 @@ export class Account extends EventEmitter {
 		let kind: StoredMedia['kind']
 		let payload: any
 		// Only formats WhatsApp shows as photos; HEIC, BMP, TIFF, AVIF, GIF, SVG and the like go as documents.
-		if (mime === 'image/jpeg' || mime === 'image/png' || mime === 'image/webp') {
+		if (opts.forward?.kind === 'sticker') {
+			kind = 'sticker'
+			payload = { sticker: buffer, mimetype: mime }
+		} else if (opts.forward?.kind === 'document') {
+			kind = 'document'
+			payload = { document: buffer, mimetype: mime, fileName: safeOriginal, ...(caption ? { caption } : {}) }
+		} else if (mime === 'image/jpeg' || mime === 'image/png' || mime === 'image/webp') {
 			kind = 'image'
 			payload = { image: buffer, mimetype: mime, ...(caption ? { caption } : {}) }
 		} else if (mime.startsWith('video/')) {
@@ -1176,10 +1446,20 @@ export class Account extends EventEmitter {
 			payload = { video: buffer, mimetype: mime, ...(caption ? { caption } : {}) }
 		} else if (mime.startsWith('audio/')) {
 			kind = 'audio'
-			payload = { audio: buffer, mimetype: mime, ptt: false }
+			payload = { audio: buffer, mimetype: mime, ptt: !!opts.forward?.ptt }
 		} else {
 			kind = 'document'
 			payload = { document: buffer, mimetype: mime, fileName: safeOriginal, ...(caption ? { caption } : {}) }
+		}
+
+		if (opts.forward) payload.contextInfo = { isForwarded: true, forwardingScore: 1 }
+		if (opts.viewOnce) {
+			if (kind === 'audio' && mime === 'audio/ogg' && !caption) payload.ptt = true
+			else if (kind !== 'image' && kind !== 'video') throw new Error('View Once requires a photo, video or Ogg voice note without a caption.')
+			payload.viewOnce = true
+		}
+		if (opts.deleteOnRead && (isJidGroup(canon) || opts.viewOnce || (kind === 'audio' && caption))) {
+			throw new Error('Delete after read requires a direct chat and no separate audio caption.')
 		}
 
 		// Pick the message id ourselves and cache the media under it *before* sending: Baileys emits the
@@ -1198,20 +1478,24 @@ export class Account extends EventEmitter {
 			fileName: storedName,
 			mimetype: mime,
 			originalName: safeOriginal,
-			size: buffer.length
+			size: buffer.length,
+			ptt: payload.ptt
 		}
+		this.prepareSend(msgId, canon, opts.deleteOnRead)
 		this.pendingSentMedia.set(msgId, storedMedia)
-		// unref: never keep the process alive just to expire this cache entry.
-		setTimeout(() => this.pendingSentMedia.delete(msgId), 60_000).unref()
-
 		try {
 			const sent = await this.sock.sendMessage(canon, payload, { ...sendOpts, messageId: msgId })
 			if (sent) this.rememberRetryMessage(sent)
 		} catch (e) {
+			this.sendRules.delete(msgId)
 			this.pendingSentMedia.delete(msgId)
 			await fs.promises.rm(storedPath, { force: true }).catch(() => {})
 			throw e
 		}
+		setTimeout(() => {
+			this.pendingSentMedia.delete(msgId)
+			this.sendRules.delete(msgId)
+		}, 60_000).unref()
 		// If the echo was stored without media anyway, attach it now.
 		const existing = this.findMessageById(msgId, canon)
 		if (existing && !existing.media) {
@@ -1221,8 +1505,7 @@ export class Account extends EventEmitter {
 		// WhatsApp audio messages do not carry captions. Send the text separately so it is not lost.
 		if (kind === 'audio' && caption) {
 			try {
-				const sent = await this.sock.sendMessage(canon, { text: caption }, sendOpts)
-				if (sent) this.rememberRetryMessage(sent)
+				await this.sendText(canon, caption, opts.replyToId)
 			} catch {
 				// Tell the UI the audio succeeded, so retrying only resends the text.
 				return { captionSent: false }
@@ -1303,18 +1586,16 @@ function unwrapMessage(msg: any): { inner: any; isViewOnce: boolean } {
 			cur = cur.ephemeralMessage.message
 			continue
 		}
+		if (cur?.viewOnceMessage || cur?.viewOnceMessageV2 || cur?.viewOnceMessageV2Extension) isViewOnce = true
 		if (cur?.viewOnceMessage?.message) {
-			isViewOnce = true
 			cur = cur.viewOnceMessage.message
 			continue
 		}
 		if (cur?.viewOnceMessageV2?.message) {
-			isViewOnce = true
 			cur = cur.viewOnceMessageV2.message
 			continue
 		}
 		if (cur?.viewOnceMessageV2Extension?.message) {
-			isViewOnce = true
 			cur = cur.viewOnceMessageV2Extension.message
 			continue
 		}
@@ -1439,11 +1720,18 @@ function quotedBody(target: StoredMessage): any {
 export function messageText(m: WAMessage, preUnwrapped?: any): string {
 	const inner = preUnwrapped ?? unwrapMessage(m.message!).inner
 	return (
+		(inner.viewOnceMessage || inner.viewOnceMessageV2 || inner.viewOnceMessageV2Extension ? 'View once media unavailable' : undefined) ??
+		inner.contactMessage?.displayName ??
+		inner.contactsArrayMessage?.displayName ??
+		(inner.locationMessage ? inner.locationMessage.name || 'Location' : undefined) ??
+		inner.buttonsMessage?.contentText ??
+		inner.interactiveMessage?.body?.text ??
+		inner.templateMessage?.hydratedTemplate?.hydratedContentText ??
 		inner.conversation ??
 		inner.extendedTextMessage?.text ??
-		inner.imageMessage?.caption ??
-		inner.videoMessage?.caption ??
-		inner.documentMessage?.caption ??
+		(inner.imageMessage?.caption || undefined) ??
+		(inner.videoMessage?.caption || undefined) ??
+		(inner.documentMessage?.caption || undefined) ??
 		inner.documentMessage?.fileName ??
 		(inner.imageMessage ? '📷 Photo' : undefined) ??
 		(inner.videoMessage ? '🎥 Video' : undefined) ??

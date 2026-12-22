@@ -1,18 +1,12 @@
-# Install and try Study WhatsApp on Windows
+# Install and try WhatsApp X on Windows
 
 This guide is for someone who has never used Git or a command line. You need a Windows 10 or 11 PC with a 64-bit Intel or AMD processor, internet access, and your own phone with WhatsApp installed. Use a spare WhatsApp number for your first test. This is an **unofficial** client: WhatsApp says linking through unofficial apps can put an account at risk of restrictions or a ban. It is not made or endorsed by WhatsApp or Meta.
 
-## Option A: Install the ready-made app (recommended)
+## Install the Windows app
 
-You do **not** need to install Git, Node.js, or any programming tools.
-
-1. On your PC, open [the Study WhatsApp Releases page](https://github.com/adityajha2004/study-whatsapp/releases/latest) in your browser. You do not need a GitHub account to download from this public repository.
-2. Find **Assets** under the latest release. If the list is collapsed, click **Assets** to expand it.
-3. Click **`Study-WhatsApp-Setup-2.0.2-x64.exe`**. Save it to **Downloads**. Do not choose **Source code (zip)**; that contains developer files, not the installer.
-4. Open **File Explorer → Downloads**, then double-click the downloaded `.exe`.
-5. Windows may say **Unknown publisher** or show a SmartScreen warning because this release is not code signed. Check that the file came from this repository's release page. If you trust it and wish to continue, choose **More info → Run anyway** when those buttons are offered. You can check its SHA-256 hash against the `SHA256SUMS.txt` file in the same release before running it.
-6. Follow the installation wizard. The default location is fine. It installs for your Windows account and creates Start menu and desktop shortcuts.
-7. Open **Study WhatsApp** from the Start menu or desktop shortcut. Keep the window open while you link your phone.
+1. Close any running copy before installing. The installer is unsigned. Only run a build you trust.
+2. Open **WhatsApp-X-Setup-2.1.0-x64.exe** from the local build folder or a [release](https://github.com/adityajha2004/study-whatsapp/releases) that lists that exact file. A release with a different filename may be the previous version.
+3. Follow the wizard and open **WhatsApp X**. If your linked account is already present, skip the QR steps.
 
 ### Link your own WhatsApp account
 
@@ -28,15 +22,15 @@ Your own account is required; no WhatsApp login is included in the download. Thi
 ### Everyday use
 
 - The app runs locally on your PC and connects to WhatsApp through Baileys. Keep the app open to receive updates.
-- Use the **Rules & Settings** button (gear icon) to change Study Mode, call alerts, read receipts, and history sync for the selected account.
+- Use the **Rules & Settings** button (gear icon) to change Study Mode, call alerts, read receipts, and promotion filtering. **Alerts** and **Timer** are in the chat header. Read the [chat controls and privacy limits](README.md#chat-controls) before using timers or View Once.
 - Calls are alerted or silenced here; answer an allowed call on your phone or official WhatsApp Desktop.
-- Files, messages, and login keys are saved on **your PC** in `%APPDATA%\Study WhatsApp\data`. Treat this folder as private. Do not upload it, include it in a ZIP, or send it to another tester.
+- Files, messages, and login keys are saved on **your PC** in `%APPDATA%\WhatsApp X\data`. Upgrades reuse existing `%APPDATA%\Study WhatsApp\data` or `%APPDATA%\study-whatsapp\data` folders. Treat these folders as private. Do not upload it, include it in a ZIP, or send it to another tester.
 
 ### Update, unlink, or remove
 
 - **Update:** Download the newer installer from the Releases page and run it. Your local account data is kept in your Windows profile.
 - **Unlink an account:** In the app's **Rules & Settings**, select **Unlink** for that account. You can also remove this PC from **Linked devices** in WhatsApp on your phone.
-- **Uninstall the app:** Open **Windows Settings → Apps → Installed apps**, find **Study WhatsApp**, and choose **Uninstall**. Uninstalling does not necessarily erase your private account data. To remove it too, first unlink the device from WhatsApp on your phone, close the app, then press **Win + R**, paste `%APPDATA%\Study WhatsApp`, and delete that folder. This permanently deletes its local messages, media, and login keys.
+- **Uninstall the app:** Open **Windows Settings → Apps → Installed apps**, find **WhatsApp X**, and choose **Uninstall**. Uninstalling does not necessarily erase your private account data. To remove it too, first unlink the device from WhatsApp on your phone, close the app, then press **Win + R**, open the profile folder listed above, verify it belongs to this app and delete it. This permanently deletes its local messages, media, and login keys.
 
 ### If something does not work
 
@@ -44,8 +38,8 @@ Your own account is required; no WhatsApp login is included in the download. Thi
 | --- | --- |
 | No QR code | Check internet access, wait a few seconds, then click **Refresh QR**. |
 | QR code expired | Click **Refresh QR** and scan the new code. |
-| Connected but chats look sparse | Wait for sync. By default, old message history is not imported; you can enable it in **Rules & Settings → Import old chat messages on link** before linking an account. |
-| App says another copy is running | Close the other Study WhatsApp window. If needed, restart Windows and open one copy. |
+| Connected but chats look sparse | New links import only the last hour of history supplied by WhatsApp. Turn off **Hide promotions** in Rules & Settings to check filtered chats. |
+| App says another copy is running | Close the other WhatsApp X window. If needed, restart Windows and open one copy. |
 | Windows blocked the installer | Confirm you downloaded the release asset from this repository. The release is unsigned, so Windows may display an unknown-publisher warning. |
 | App still will not start | Open a [GitHub issue](https://github.com/adityajha2004/study-whatsapp/issues) with your Windows version, the app version, and what happened. Do not attach your private `data` folder or a QR code. |
 

@@ -47,6 +47,7 @@ function addAccount(id: string) {
 	acc.on('status', s => say(`[${id}] ${s}`))
 	acc.on('qr', (qr: string) => qrcode.generate(qr, { small: true }))
 	acc.on('message', (m: StoredMessage) => {
+		if (!acc.listed(acc.policy.notifyChats, m.chat)) return
 		const where = acc.displayName(m.chat)
 		const who = m.chat.endsWith('@g.us') ? ` · ${m.pushName ?? m.sender.split('@')[0]}` : ''
 		say(`[${id}] ✉ ${where}${who}: ${m.text.slice(0, 80)}`)
@@ -142,6 +143,8 @@ async function run(line: string) {
 		case 'chats': {
 			const acc = need()
 			const rows = [...acc.messages.entries()]
+				.map(([chat, msgs]) => [chat, msgs.filter(m => acc.visible(m))] as const)
+				.filter(([, msgs]) => msgs.length)
 				.map(([chat, msgs]) => ({ chat, last: msgs[msgs.length - 1], unread: msgs.filter(m => !m.readLocally).length }))
 				.sort((a, b) => b.last.ts - a.last.ts)
 			lastChatList = rows.map(r => r.chat)
@@ -155,7 +158,7 @@ async function run(line: string) {
 			const acc = need()
 			const chat = resolveChat(acc, args[0])
 			const n = Number(args[1] ?? 20)
-			for (const m of (acc.messages.get(chat) ?? []).slice(-n)) {
+			for (const m of (acc.messages.get(chat) ?? []).filter(m => acc.visible(m)).slice(-n)) {
 				const who = m.fromMe ? 'me' : (m.pushName ?? m.sender.split('@')[0])
 				console.log(`${m.readLocally ? ' ' : '•'} ${fmtTime(m.ts)}  ${who}: ${m.text}`)
 			}
@@ -173,7 +176,7 @@ async function run(line: string) {
 			const text = line.trim().split(/\s+/).slice(2).join(' ')
 			if (!text) throw new Error('Usage: send <chat> <text>')
 			if (!acc.sock || acc.state !== 'open') throw new Error('Account not connected.')
-			await acc.sock.sendMessage(chat, { text })
+			await acc.sendText(chat, text)
 			return console.log(`Sent as ${acc.id} (${acc.sock.user?.id}).`)
 		}
 		case 'receipt-allow':
@@ -266,7 +269,7 @@ async function run(line: string) {
 	}
 }
 
-console.log('Study-mode WhatsApp client — Stage 1 prototype. Type `help`.')
+console.log('WhatsApp X. Type `help`.')
 console.log('⚠ Unofficial client: test with a spare number first. Your phone still sends its own receipts and rings for calls.')
 
 // Reconnect previously linked accounts.

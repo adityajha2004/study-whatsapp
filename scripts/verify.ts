@@ -22,7 +22,7 @@ async function test(name: string, fn: () => Promise<void> | void) {
 	console.log(`  ✓ ${name}`)
 }
 
-console.log('Running Study WhatsApp v2 verification suite...\n')
+console.log('Running WhatsApp X verification suite...\n')
 
 // 1. Crash-resilient EventLog
 await test('Crash-resilient EventLog skips corrupted JSONL lines', () => {
@@ -550,6 +550,188 @@ await test('Storage hardening: media LRU quota, baileys.log rotation, and getMes
 	assert.equal(acc.rotateLogIfLarge(200), true)
 	assert.equal(fs.existsSync(logPath), false)
 	assert.equal(fs.existsSync(`${logPath}.1`), true)
+})
+
+const chat = '919111111111@s.whatsapp.net'
+const other = '919222222222@s.whatsapp.net'
+const now = Math.floor(Date.now() / 1000)
+const incoming = (id: string, text: string, ts = now, remoteJid = chat) => ({
+	key: { id, remoteJid, fromMe: false }, messageTimestamp: ts, message: { conversation: text }
+})
+
+await test('New link imports the last hour, merges LIDs, keeps contacts and persists unread state', async () => {
+	const policy = defaultPolicy()
+	const acc = new Account('recent', () => policy)
+	const lid = '112233@lid'
+	const events: unknown[] = []
+	acc.on('message', m => events.push(m))
+	await (acc as any).onMessage(incoming('pre', 'before mapping', now - 40, lid), false)
+	const batch = {
+		contacts: [{ id: lid, name: 'Test contact' }, { id: other, name: 'No messages' }],
+		lidPnMappings: [{ lid, pn: chat }], chats: [{ id: lid, unreadCount: 1 }],
+		messages: [incoming('new', 'latest', now, lid), incoming('edge', 'boundary', now - 3600),
+			incoming('old', 'excluded', now - 3601)]
+	}
+	await (acc as any).importHistory(batch, now)
+	await (acc as any).importHistory(batch, now)
+	assert.deepEqual(acc.messages.get(chat)?.map(m => m.id), ['edge', 'pre', 'new'])
+	assert.equal(acc.messages.has(lid), false)
+	assert.equal(acc.contacts.size, 2)
+	assert.equal(acc.displayName(chat), 'Test contact')
+	assert.equal(events.length, 0)
+	await acc.disconnect()
+	const restored = new Account('recent', () => policy)
+	assert.equal(restored.messages.get(chat)?.at(-1)?.readLocally, false)
+	assert.equal(restored.messages.get(chat)?.[0].readLocally, true)
+	await (restored as any).onMessage(incoming('live', 'live'), true)
+	assert.equal(restored.messages.get(chat)?.length, 4)
+	await restored.disconnect()
+})
+
+await test('Alerts are per account and opt-in. Filtering hides ads, keeps OTPs and can be disabled', async () => {
+	const alerts: string[] = []
+	const manager = new AccountManager({ onNotify: (_title, body) => alerts.push(body) })
+	const acc = manager.registerAccount('alerts', false)
+	await (acc as any).onMessage(incoming('quiet', 'no alert'), true)
+	await manager.setListed('alerts', 'notify', chat, true)
+	await (acc as any).onMessage(incoming('loud', 'one alert'), true)
+	await (acc as any).onMessage(incoming('elsewhere', 'no alert', now, other), true)
+	await manager.setListed('alerts', 'notify', other, true)
+	await (acc as any).onMessage({ ...incoming('ad', 'Shop now', now, other), pushName: 'Lenskart' }, true)
+	assert.deepEqual(alerts, ['one alert'])
+	assert.equal(manager.getMessages('alerts', other).length, 0)
+	assert.equal((await manager.chatViews(acc)).some(c => c.jid === other), false)
+	await (acc as any).onMessage({ ...incoming('otp', 'Your OTP is 1234', now, other), pushName: 'Lenskart' }, true)
+	assert.equal(manager.getMessages('alerts', other).length, 1)
+	assert.equal(alerts.length, 2)
+	manager.setPromotions('alerts', false)
+	assert.equal(manager.getMessages('alerts', other).length, 3)
+	await manager.setListed('alerts', 'notify', chat, false)
+	await (acc as any).onMessage(incoming('silent', 'off'), true)
+	assert.equal(alerts.length, 2)
+	await manager.shutdown()
+})
+
+function fakeConnection(acc: InstanceType<typeof Account>) {
+	const sent: any[] = []
+	acc.sock = {
+		user: { id: '910000000000:1@s.whatsapp.net' },
+		signalRepository: { lidMapping: { getLIDForPN: async () => null } },
+		sendMessage: async (jid: string, content: any, opts: any) => {
+			sent.push({ jid, content, opts })
+			if (content.delete) return
+			const key = { remoteJid: jid, fromMe: true, id: opts.messageId }
+			const body = content.text ? { conversation: content.text } : content.image ?
+				{ imageMessage: { caption: content.caption } } : { documentMessage: { fileName: content.fileName } }
+			const msg = { key, messageTimestamp: Math.floor(Date.now() / 1000),
+				message: content.viewOnce ? { viewOnceMessage: { message: body } } : body }
+			await (acc as any).onMessage(msg, false)
+			return msg
+		}
+	} as any
+	acc.state = 'open'
+	return sent
+}
+
+await test('A captionless photo stays in the chat list. A later revoke stub preserves the local copy', async () => {
+	const manager = new AccountManager()
+	const acc = manager.registerAccount('captionless', false)
+	const key = { remoteJid: chat, id: 'picture', fromMe: false }
+	await (acc as any).onMessage({ key, message: { imageMessage: { caption: '', jpegThumbnail: Buffer.from('preview') } } }, true)
+	assert.equal((await manager.chatViews(acc))[0].lastText, '📷 Photo')
+	const { WAMessageStubType } = await import('baileys')
+	await (acc as any).onMessage({ key, messageStubType: WAMessageStubType.REVOKE }, false)
+	const saved = manager.getMessages(acc.id, chat)[0]
+	assert.equal(saved.isDeleted, true)
+	assert.equal(saved.previewOnly, true)
+	await assert.rejects(acc.forward(chat, key.id, other), /unavailable/)
+	await manager.shutdown()
+})
+
+await test('Revokes before content, text and media forwarding, View Once, and owner-only deletion', async () => {
+	const manager = new AccountManager()
+	const acc = manager.registerAccount('actions', false)
+	const sent = fakeConnection(acc)
+	;(acc as any).markDeleted(chat, 'early')
+	await (acc as any).onMessage(incoming('early', 'original'), true)
+	assert.equal(manager.getMessages('actions', chat)[0].isDeleted, true)
+	await assert.rejects(acc.deleteMessage(chat, 'early'), /your own/)
+	await assert.rejects(acc.forward(other, 'early', chat), /unavailable/)
+	await acc.forward(chat, 'early', other)
+	assert.equal(sent[0].jid, other)
+	assert.equal(sent[0].content.text, 'original')
+	assert.ok(sent[0].content.contextInfo.isForwarded)
+	const bytes = Buffer.from('test photo')
+	await acc.sendMedia(chat, bytes, { fileName: 'pic.jpg', mimetype: 'image/jpeg', caption: 'photo', viewOnce: true })
+	assert.ok(sent[1].content.viewOnce)
+	const id = sent[1].opts.messageId
+	assert.equal(acc.messages.get(chat)?.at(-1)?.isViewOnce, true)
+	await acc.forward(chat, id, other)
+	assert.deepEqual(sent[2].content.image, bytes)
+	assert.equal(sent[2].content.caption, 'photo')
+	assert.ok(!sent[2].content.viewOnce)
+	await assert.rejects(acc.sendMedia(chat, bytes, { fileName: 'f.pdf', mimetype: 'application/pdf', viewOnce: true }), /View Once/)
+	await acc.deleteMessage(chat, id)
+	assert.equal(sent[3].content.delete.id, id)
+	assert.equal(manager.getMessages('actions', chat).length, 1)
+	assert.equal(acc.lookupMessageForRetry({ remoteJid: chat, id }), undefined)
+	await manager.shutdown()
+})
+
+await test('Timers survive disable and restart, expire held and sent content and do not revive on replay', async () => {
+	const manager = new AccountManager()
+	const acc = manager.registerAccount('timers', false)
+	const sent = fakeConnection(acc)
+	const realNow = Date.now
+	const base = now * 1000
+	try {
+		Date.now = () => base
+		assert.throws(() => manager.setTimer('timers', chat, -1))
+		manager.setTimer('timers', chat, 0.5)
+		await acc.sendText(chat, 'timed outgoing')
+		const id = sent[0].opts.messageId
+		Date.now = () => base + 10000
+		manager.setTimer('timers', chat, 0)
+		acc.policy.holdChats.push(chat)
+		await (acc as any).onMessage(incoming('held', 'earlier session', now + 2), true)
+		acc.policy.holdChats = []
+		await (acc as any).onMessage(incoming('normal', 'keep', now + 11), true)
+		assert.equal(acc.held.get(chat)?.[0].expiresAt, base + 32000)
+		assert.equal(acc.messages.get(chat)?.[0].expiresAt, base + 30000)
+		assert.equal(acc.messages.get(chat)?.at(-1)?.expiresAt, undefined)
+		await acc.disconnect()
+		const restored = new Account('timers', () => acc.policy)
+		const requests = fakeConnection(restored)
+		Date.now = () => base + 33000
+		;(restored as any).scheduleExpiry()
+		await (restored as any).pendingRevokes
+		assert.equal(requests.length, 1)
+		assert.equal(requests[0].content.delete.id, id)
+		assert.equal(restored.held.get(chat)?.length, 0)
+		assert.deepEqual(restored.messages.get(chat)?.map(m => m.text), ['keep'])
+		assert.equal(restored.lookupMessageForRetry({ id, remoteJid: chat }), undefined)
+		await restored.disconnect()
+		const again = new Account('timers', () => acc.policy)
+		await (again as any).onMessage(incoming('held', 'replayed', now + 33), true)
+		assert.deepEqual(again.messages.get(chat)?.map(m => m.text), ['keep'])
+		await again.disconnect()
+	} finally {
+		Date.now = realNow
+	}
+})
+
+await test('File delete-on-read waits for a read receipt, never delivery alone', async () => {
+	const acc = new Account('onread', defaultPolicy)
+	const sent = fakeConnection(acc)
+	await acc.sendMedia(chat, Buffer.from('pdf'), { fileName: 'a.pdf', mimetype: 'application/pdf', deleteOnRead: true })
+	const key = acc.messages.get(chat)![0].key
+	;(acc as any).setStatus(key, 3)
+	assert.equal(sent.length, 1)
+	;(acc as any).setStatus(key, 4)
+	await (acc as any).pendingRevokes
+	assert.equal(sent[1].content.delete.id, key.id)
+	assert.equal(acc.messages.get(chat)?.length, 0)
+	await acc.disconnect()
 })
 
 fs.rmSync(tmpDir, { recursive: true, force: true })

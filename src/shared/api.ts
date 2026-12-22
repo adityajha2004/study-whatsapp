@@ -2,7 +2,7 @@
 
 export type AccountState = 'connecting' | 'qr' | 'open' | 'closed' | 'logged-out'
 export type CallMode = 'everyone' | 'blocklist' | 'allowlist'
-export type PolicyList = 'receipt' | 'call-allow' | 'call-block' | 'hold'
+export type PolicyList = 'receipt' | 'call-allow' | 'call-block' | 'hold' | 'notify'
 
 export interface AccountView {
 	id: string
@@ -30,6 +30,8 @@ export interface ChatView {
 	callsAllowed: boolean
 	callsBlocked: boolean
 	hold: boolean
+	notify: boolean
+	minutes: number
 }
 
 export interface ContactView {
@@ -76,6 +78,9 @@ export interface MessageView {
 	status?: 'sent' | 'delivered' | 'read' | 'played'
 	media?: MediaView
 	isViewOnce?: boolean
+	deleteOnRead?: boolean
+	expiresAt?: number
+	previewOnly?: boolean
 	isDeleted?: boolean
 	/** The media file was deleted to stay under the disk quota. */
 	mediaRemoved?: boolean
@@ -108,7 +113,7 @@ export interface PolicyView {
 	studyMode: boolean
 	callMode: CallMode
 	allowUnknown: boolean
-	syncHistoryMessages: boolean
+	hidePromotions: boolean
 	receiptAllowlist: { jid: string; name: string }[]
 	callAllowlist: { jid: string; name: string }[]
 	callBlocklist: { jid: string; name: string }[]

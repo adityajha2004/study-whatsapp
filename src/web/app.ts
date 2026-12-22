@@ -45,13 +45,15 @@ const api = {
 	setFocus: (focused: boolean) => call<void>('setFocus', focused),
 	openChat: (acc: string, chat: string | null) => call<{ receiptSent: boolean } | null>('openChat', acc, chat),
 	send: (acc: string, chat: string, text: string, replyToId?: string) => call<void>('send', acc, chat, text, replyToId),
-	sendMedia: async (acc: string, chat: string, file: File, caption?: string, replyToId?: string) => {
+	sendMedia: async (acc: string, chat: string, file: File, caption?: string, replyToId?: string, mode: 'normal' | 'once' | 'read' = 'normal') => {
 		// Metadata goes in the body (JSON, then the file bytes), never in headers: a long caption would
 		// overflow the server's header size limit.
 		const meta = new TextEncoder().encode(
 			JSON.stringify({
 				acc,
 				chat,
+				viewOnce: mode === 'once',
+				deleteOnRead: mode === 'read',
 				fileName: file.name || 'file',
 				mimetype: file.type || 'application/octet-stream',
 				...(caption ? { caption } : {}),
@@ -73,7 +75,10 @@ const api = {
 	setListed: (acc: string, list: PolicyList, chat: string, on: boolean) => call<void>('setListed', acc, list, chat, on),
 	setCallMode: (acc: string, mode: CallMode) => call<void>('setCallMode', acc, mode),
 	setAllowUnknown: (acc: string, on: boolean) => call<void>('setAllowUnknown', acc, on),
-	setSyncHistory: (acc: string, on: boolean) => call<void>('setSyncHistory', acc, on),
+	setPromotions: (acc: string, on: boolean) => call<void>('setPromotions', acc, on),
+	setTimer: (acc: string, chat: string, minutes: number) => call<void>('setTimer', acc, chat, minutes),
+	forward: (acc: string, chat: string, id: string, to: string) => call<void>('forward', acc, chat, id, to),
+	deleteMessage: (acc: string, chat: string, id: string) => call<void>('deleteMessage', acc, chat, id),
 	setStudy: (acc: string, on: boolean) => call<StudySummary | null>('setStudy', acc, on),
 	calls: (acc: string) => call<CallView[]>('calls', acc),
 	receipts: (acc: string) => call<ReceiptView[]>('receipts', acc),
@@ -122,6 +127,7 @@ let qrFor: string | null = null
 let callModeCache: CallMode = 'blocklist'
 const drafts = new Map<string, string>()
 let replyTarget: { id: string; senderName: string; text: string } | null = null
+const sending = new Set<string>()
 let pendingFile: File | null = null
 let pendingFilePreviewUrl: string | null = null
 
@@ -219,14 +225,6 @@ function modal(content: (close: () => void) => Node[], extraClass = '') {
 	return close
 }
 
-// ---------- theme ----------
-
-function applyTheme(theme: 'dark' | 'light') {
-	document.documentElement.dataset.theme = theme
-	localStorage.setItem('swa_theme', theme)
-}
-applyTheme((localStorage.getItem('swa_theme') as 'dark' | 'light') || 'dark')
-
 // ---------- gentle Web Audio chime for allowed incoming calls ----------
 
 function playCallChime() {
@@ -278,7 +276,6 @@ async function loadAccounts() {
 }
 
 function renderRail() {
-	const theme = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark'
 	$('rail').replaceChildren(
 		...accounts.map(a =>
 			h(
@@ -293,20 +290,7 @@ function renderRail() {
 				a.unread ? h('span', { class: 'badge' }, a.unread > 99 ? '99+' : a.unread) : null
 			)
 		),
-		h('button', { class: 'acct add', title: 'Add WhatsApp account via QR', onclick: addAccountDialog }, '+'),
-		h('div', { class: 'rail-spacer' }),
-		h(
-			'button',
-			{
-				class: 'acct theme-btn',
-				title: theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode',
-				onclick: () => {
-					applyTheme(theme === 'dark' ? 'light' : 'dark')
-					renderRail()
-				}
-			},
-			theme === 'dark' ? '☀️' : '🌙'
-		)
+		h('button', { class: 'acct add', title: 'Add WhatsApp account via QR', onclick: addAccountDialog }, '+')
 	)
 }
 
@@ -381,8 +365,8 @@ function renderSidebarHeader() {
 				h(
 					'div',
 					{ class: 'side-brand' },
-					h('h2', {}, a.id),
-					h('small', {}, `${a.me ? `+${a.me} · ` : ''}${stateText[a.state]}`)
+					h('h2', {}, 'WhatsApp ', h('span', { style: 'color:var(--accent)' }, 'X')),
+					h('small', {}, `${a.id} · ${stateText[a.state]}`)
 				),
 				h(
 					'div',
@@ -578,17 +562,18 @@ async function selectChat(jid: string) {
 	if (draftKey()) drafts.set(draftKey(), input.value)
 
 	openChat = jid
+	setSendMode('normal')
 	clearReply()
 	clearAttachment()
 	const r = await guard(api.openChat(current, jid))
 
 	input.value = drafts.get(draftKey()) ?? ''
-	autoGrowTextarea(input)
 
 	await loadSidebarData()
 	renderSidebarHeader()
 	renderSidebarList()
 	await renderChat(true)
+	autoGrowTextarea(input)
 	if (r?.receiptSent) toast('Read receipt sent (contact is on your blue-tick allowlist).')
 }
 
@@ -607,21 +592,8 @@ async function renderChat(forceScrollBottom = false) {
 			h(
 				'div',
 				{ class: 'welcome-card' },
-				h('div', { class: 'welcome-icon' }, '💬'),
-				h('h1', {}, 'Study WhatsApp'),
-				h(
-					'p',
-					{},
-					'Read messages privately without sending blue ticks, cache incoming media, preserve deleted & one-time messages, and filter calls during study sessions.'
-				),
-				h(
-					'div',
-					{ class: 'welcome-pills' },
-					h('span', { class: 'welcome-pill' }, 'Browser & Desktop'),
-					h('span', { class: 'welcome-pill' }, 'Anti-Delete & One-Time'),
-					h('span', { class: 'welcome-pill' }, 'Selective Read Receipts'),
-					h('span', { class: 'welcome-pill' }, 'Multi-Account QR')
-				),
+				h('h1', {}, 'WhatsApp ', h('span', {}, 'X')),
+				h('p', {}, a ? 'Select a chat to get started.' : 'Link your phone to see recent chats and contacts.'),
 				!a ? h('button', { class: 'btn', onclick: addAccountDialog }, 'Link WhatsApp Account') : null
 			)
 		)
@@ -654,8 +626,8 @@ async function renderChat(forceScrollBottom = false) {
 	const callToggle = isGroup
 		? null
 		: callModeCache === 'blocklist'
-			? toggle('call-block', !!c.callsBlocked, '🔕 Calls: blocked', '📞 Calls: allowed', 'red')
-			: toggle('call-allow', !!c.callsAllowed, '📞 Calls: allowed', '🔕 Calls: blocked in study')
+			? toggle('call-block', !!c.callsBlocked, 'Calls blocked', 'Calls on', 'red')
+			: toggle('call-allow', !!c.callsAllowed, 'Calls on', 'Calls muted')
 
 	$('chat-header').replaceChildren(
 		h('div', { class: 'avatar', style: `background:${avatarColor(chat)}` }, isGroup ? '👥' : initials(name)),
@@ -663,9 +635,12 @@ async function renderChat(forceScrollBottom = false) {
 		h(
 			'div',
 			{ class: 'toggles' },
-			toggle('receipt', !!c.receipts, '✓✓ Ticks: sent', '✓✓ Ticks: hidden'),
+			toggle('notify', c.notify, 'Alerts on', 'Alerts off'),
+			h('button', { class: 'toggle' + (c.minutes ? ' on' : ''), title: 'Disappearing messages', onclick: () => timerDialog(a.id, c) },
+				c.minutes ? c.minutes + ' min' : 'Timer off'),
+			toggle('receipt', !!c.receipts, 'Ticks on', 'Ticks off'),
 			callToggle,
-			toggle('hold', !!c.hold, '⏸ Held', '⏸ Hold', 'amber')
+			toggle('hold', !!c.hold, 'Held', 'Hold', 'amber')
 		)
 	)
 
@@ -681,6 +656,9 @@ async function renderChat(forceScrollBottom = false) {
 	}
 
 	// Preserve scroll position and active <video>/<audio> playback via incremental DOM patching.
+	if (replyTarget && !msgs.some(m => m.id === replyTarget!.id)) clearReply()
+	const lightbox = document.querySelector<HTMLImageElement>('.modal.lightbox img')
+	if (lightbox && !msgs.some(m => m.media?.url === lightbox.getAttribute('src'))) $('modal-root').replaceChildren()
 	const listEl = $('chat-messages')
 	const nearBottom = forceScrollBottom || listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 90
 	patchMessages(listEl, `${a.id}|${chat}`, msgs, isGroup)
@@ -691,9 +669,9 @@ async function renderChat(forceScrollBottom = false) {
 	const input = $<HTMLTextAreaElement>('compose-input')
 	const sendBtn = $<HTMLButtonElement>('compose-send')
 	const attachBtn = $<HTMLButtonElement>('attach-btn')
-	input.disabled = a.state !== 'open'
-	sendBtn.disabled = a.state !== 'open'
-	attachBtn.disabled = a.state !== 'open'
+	input.disabled = a.state !== 'open' || sending.has(draftKey())
+	sendBtn.disabled = input.disabled
+	attachBtn.disabled = input.disabled
 	input.placeholder = pendingFile ? 'Add a caption (optional)…' : a.state === 'open' ? 'Type a message' : `${a.id} is not connected`
 }
 
@@ -744,7 +722,7 @@ function messageSig(m: MessageView): string {
 		m.ts,
 		m.status ?? '',
 		!!m.isDeleted,
-		!!m.isViewOnce,
+		!!m.isViewOnce, m.mediaRemoved, m.expiresAt, m.deleteOnRead, m.previewOnly,
 		m.media ?? null,
 		m.quoted ?? null,
 		m.reactions ?? null
@@ -758,9 +736,13 @@ function buildMessageNode(m: MessageView, isGroup: boolean): HTMLElement {
 		m.media && ['📷 Photo', '🎥 Video', '🎤 Voice message', '🎵 Audio', '✨ Sticker'].includes(m.text)
 
 	const flags: Node[] = []
-	if (m.isViewOnce) flags.push(h('span', { class: 'flag-badge view-once' }, '[This message was one-time]'))
-	if (m.isDeleted) flags.push(h('span', { class: 'flag-badge deleted' }, '[This message was deleted]'))
-	if (m.mediaRemoved) flags.push(h('span', { class: 'flag-badge' }, '[Media removed to save space]'))
+	if (m.isViewOnce) flags.push(h('span', { class: 'flag-badge view-once' }, 'View once'))
+	if (m.isDeleted) flags.push(h('span', { class: 'flag-badge deleted' }, 'Deleted'))
+	if (m.mediaRemoved) flags.push(h('span', { class: 'flag-badge' }, 'Media unavailable'))
+	if (m.previewOnly) flags.push(h('span', { class: 'flag-badge' }, 'Preview only'))
+	if (m.deleteOnRead) flags.push(h('span', { class: 'flag-badge' }, 'Delete on read receipt'))
+	if (m.expiresAt) flags.push(h('span', { class: 'flag-badge', title: new Date(m.expiresAt).toLocaleString() },
+		'Expires ' + new Date(m.expiresAt).toLocaleTimeString()))
 
 	const bubbleClasses = [
 		'msg',
@@ -778,7 +760,7 @@ function buildMessageNode(m: MessageView, isGroup: boolean): HTMLElement {
 		h(
 			'div',
 			{ class: bubbleClasses },
-			h('button', { type: 'button', class: 'msg-reply-btn', title: 'Reply to this message', onclick: () => setReply(m) }, '↩'),
+			h('button', { type: 'button', class: 'msg-reply-btn', title: 'Message actions', 'aria-label': 'Message actions', onclick: () => messageActions(m) }, '•••'),
 			isGroup && !m.fromMe ? h('div', { class: 'sender' }, m.senderName) : null,
 			m.quoted
 				? h(
@@ -876,7 +858,7 @@ function patchMessages(listEl: HTMLElement, chatKey: string, msgs: MessageView[]
 
 		// If a video/audio player inside this bubble is currently playing, patch ticks/reactions in place.
 		const activeMedia = prev?.querySelector<HTMLMediaElement>('video, audio')
-		if (prev && activeMedia && !activeMedia.paused && !activeMedia.ended) {
+		if (prev && activeMedia && !activeMedia.paused && !activeMedia.ended && !m.isDeleted) {
 			// Keep the old signature so content changes are rendered when playback stops.
 			if (!activeMedia.dataset.refreshOnPause) {
 				activeMedia.dataset.refreshOnPause = 'true'
@@ -922,9 +904,6 @@ function patchMessages(listEl: HTMLElement, chatKey: string, msgs: MessageView[]
 }
 
 function renderMessages(msgs: MessageView[], isGroup: boolean): Node[] {
-	if (!msgs.length) {
-		return [h('div', { class: 'empty' }, 'No messages loaded in this chat yet. New incoming and outgoing messages will appear here.')]
-	}
 	const out: Node[] = []
 	let lastDay = ''
 	for (const m of msgs) {
@@ -933,62 +912,7 @@ function renderMessages(msgs: MessageView[], isGroup: boolean): Node[] {
 			out.push(h('div', { class: 'day', 'data-day': day }, new Date(m.ts * 1000).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })))
 			lastDay = day
 		}
-		const ticks = m.fromMe ? (m.status === 'read' || m.status === 'played' ? '✓✓' : m.status === 'delivered' ? '✓✓' : '✓') : ''
-		const isStickerOnly = m.media?.kind === 'sticker' && !m.isDeleted && !m.isViewOnce
-		const hideRedundantPlaceholder =
-			m.media && ['📷 Photo', '🎥 Video', '🎤 Voice message', '🎵 Audio', '✨ Sticker'].includes(m.text)
-
-		const flags: Node[] = []
-		if (m.isViewOnce) flags.push(h('span', { class: 'flag-badge view-once' }, '[This message was one-time]'))
-		if (m.isDeleted) flags.push(h('span', { class: 'flag-badge deleted' }, '[This message was deleted]'))
-		if (m.mediaRemoved) flags.push(h('span', { class: 'flag-badge' }, '[Media removed to save space]'))
-
-		const bubbleClasses = [
-			'msg',
-			m.fromMe ? 'me' : '',
-			isStickerOnly ? 'sticker-only' : '',
-			m.isDeleted ? 'deleted' : '',
-			m.isViewOnce ? 'view-once' : ''
-		]
-			.filter(Boolean)
-			.join(' ')
-
-		out.push(
-			h(
-				'div',
-				{ class: `msg-wrap${m.fromMe ? ' me' : ''}`, 'data-msg-id': m.id, 'data-sig': messageSig(m) },
-				h(
-					'div',
-					{ class: bubbleClasses },
-					h('button', { type: 'button', class: 'msg-reply-btn', title: 'Reply to this message', onclick: () => setReply(m) }, '↩'),
-					isGroup && !m.fromMe ? h('div', { class: 'sender' }, m.senderName) : null,
-					m.quoted
-						? h(
-								'div',
-								{ class: 'quoted-box', onclick: () => scrollToMessage(m.quoted!.id) },
-								h('div', { class: 'quoted-sender' }, m.quoted.senderName),
-								h('div', { class: 'quoted-text' }, m.quoted.text)
-							)
-						: null,
-					flags.length ? h('div', { class: 'msg-flags' }, flags) : null,
-					renderMedia(m),
-					!hideRedundantPlaceholder && !isStickerOnly ? h('div', { class: 'msg-text' }, ...linkifyText(m.text)) : null,
-					h(
-						'div',
-						{ class: 'meta' },
-						new Date(m.ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-						ticks ? h('span', { class: `ticks${m.status === 'read' || m.status === 'played' ? ' read' : ''}` }, ticks) : null
-					)
-				),
-				m.reactions?.length
-					? h(
-							'div',
-							{ class: 'reactions' },
-							...m.reactions.map(r => h('span', { class: 'reaction-pill' }, r.count > 1 ? `${r.emoji} ${r.count}` : r.emoji))
-						)
-					: null
-			)
-		)
+		out.push(buildMessageNode(m, isGroup))
 	}
 	return out
 }
@@ -1102,12 +1026,12 @@ async function renderPanel() {
 						h('button', { class: `switch${p.allowUnknown ? ' on' : ''}`, onclick: async () => { await api.setAllowUnknown(a.id, !p.allowUnknown); void renderPanel() } })
 					)
 				: null,
-			h('div', { class: 'section' }, 'Sync Preferences'),
+			h('div', { class: 'section' }, 'Messages'),
 			h(
 				'div',
 				{ class: 'setting' },
-				h('div', {}, 'Import old chat messages on link', h('div', { class: 'sub' }, 'Off = sync contacts & groups only')),
-				h('button', { class: `switch${p.syncHistoryMessages ? ' on' : ''}`, onclick: async () => { await api.setSyncHistory(a.id, !p.syncHistoryMessages); void renderPanel() } })
+				h('div', {}, 'Hide promotions', h('div', { class: 'sub' }, 'Filter Jio, Lenskart and likely business offers. Turn off to see them again.')),
+				h('button', { class: `switch${p.hidePromotions ? ' on' : ''}`, 'aria-label': 'Hide promotions', onclick: async () => { await guard(api.setPromotions(a.id, !p.hidePromotions)); await renderAll() } })
 			),
 			...people('Send blue ticks (read receipts)', p.receiptAllowlist, 'receipt'),
 			...(p.callMode === 'blocklist' ? people('Blocked callers', p.callBlocklist, 'call-block') : people('Allowed callers', p.callAllowlist, 'call-allow')),
@@ -1143,7 +1067,14 @@ async function renderAll() {
 
 async function setListed(list: PolicyList, on: boolean, jid = openChat) {
 	if (!current || !jid) return
-	await guard(api.setListed(current, list, jid, on))
+	const acc = current
+	if (list === 'notify' && on && !navigator.userAgent.includes('Electron/')) {
+		if (!('Notification' in window) || await Notification.requestPermission() !== 'granted') {
+			toast('Allow notifications for this site in your browser first.', 'warn')
+			return
+		}
+	}
+	await guard(api.setListed(acc, list, jid, on))
 	await renderAll()
 }
 
@@ -1264,6 +1195,130 @@ function forget(id: string) {
 
 // ---------- wire persistent search & compose inputs once ----------
 
+function timerDialog(acc: string, c: ChatView) {
+	modal(close => {
+		const input = h('input', { type: 'number', min: 0, step: 'any', required: true,
+			value: c.minutes || '', placeholder: 'Minutes, e.g. 0.5 or 30', 'aria-label': 'Minutes' })
+		const save = async (minutes: number) => {
+			if (await guard(api.setTimer(acc, c.jid, minutes).then(() => true))) {
+				close()
+				await renderChat()
+			}
+		}
+		return [h('form', { onsubmit: (e: Event) => { e.preventDefault(); void save(input.valueAsNumber) } },
+			h('h3', {}, 'Disappearing messages'),
+			h('p', {}, 'New messages disappear here after this many minutes. Enter 0.5 for 30 seconds. Earlier timers keep running.'),
+			input,
+			h('p', {}, 'For messages sent here, the app also requests deletion from WhatsApp if online at expiry. Others may keep copies.'),
+			h('div', { class: 'actions' },
+				h('button', { type: 'button', class: 'btn ghost', onclick: close }, 'Cancel'),
+				c.minutes ? h('button', { type: 'button', class: 'btn ghost', onclick: () => save(0) }, 'Turn off') : null,
+				h('button', { class: 'btn' }, 'Save')))]
+	})
+}
+
+function messageActions(m: MessageView) {
+	const acc = current!, chat = openChat!
+	modal(close => [
+		h('h3', {}, 'Message'),
+		h('div', { class: 'action-list' },
+			h('button', { onclick: () => { close(); setReply(m) } }, 'Reply'),
+			!m.mediaRemoved && !m.previewOnly ? h('button', { onclick: () => forwardDialog(acc, chat, m) }, 'Forward') : null,
+			m.fromMe && !m.isDeleted ? h('button', { class: 'danger', onclick: async () => {
+				close()
+				if (await guard(api.deleteMessage(acc, chat, m.id).then(() => true))) toast('Deletion requested from WhatsApp.')
+			} }, 'Delete') : null,
+			h('button', { onclick: close }, 'Cancel'))
+	])
+}
+
+function forwardDialog(acc: string, chat: string, m: MessageView) {
+	modal(close => {
+		const search = h('input', { type: 'search', placeholder: 'Name or full phone number', 'aria-label': 'Forward to' })
+		const list = h('div', { class: 'action-list recipients' })
+		const people = new Map([...chats, ...contacts, ...groups].map(c => [c.jid, c.name]))
+		let sending = false
+		const send = async (jid: string) => {
+			if (sending) return
+			sending = true
+			if (await guard(api.forward(acc, chat, m.id, jid).then(() => true))) {
+				close()
+				toast('Forwarded')
+			}
+			sending = false
+		}
+		const render = () => {
+			const q = search.value.toLowerCase().trim()
+			const rows = [...people].filter(([jid, name]) => (name + ' ' + jid.split('@')[0]).toLowerCase().includes(q))
+			const digits = q.replace(/[ +()-]/g, '')
+			if (/^\d{7,15}$/.test(digits) && !people.has(digits + '@s.whatsapp.net')) rows.unshift([digits + '@s.whatsapp.net', '+' + digits])
+			list.replaceChildren(...rows.map(([jid, name]) => h('button', { onclick: () => send(jid) }, name,
+				h('small', {}, jid.endsWith('@g.us') ? 'Group' : jid.split('@')[0]))))
+		}
+		search.oninput = render
+		render()
+		return [h('h3', {}, 'Forward to'), h('p', {}, 'Select one recipient to send a regular copy.'), search, list,
+			h('div', { class: 'actions' }, h('button', { class: 'btn ghost', onclick: close }, 'Cancel'))]
+	})
+}
+
+let sendMode: 'normal' | 'once' | 'read' = 'normal'
+function setSendMode(mode: typeof sendMode) {
+	sendMode = mode
+	const btn = $('send-mode')
+	btn.textContent = mode === 'normal' ? '①' : mode === 'once' ? 'View once' : 'On read'
+	btn.classList.toggle('on', mode !== 'normal')
+}
+
+function chooseMode() {
+	modal(close => {
+		const option = (mode: typeof sendMode, label: string) => h('button', { onclick: () => { setSendMode(mode); close() } }, label)
+		const native = !pendingFile || /^(image\/(jpeg|png|webp)|video\/.+|audio\/ogg)$/i.test(pendingFile.type)
+		return [h('h3', {}, 'Send this message'),
+			h('div', { class: 'action-list' },
+				option('normal', 'Normal'),
+				native ? option('once', pendingFile ? 'View once' : 'View once as an image') : null,
+				pendingFile && !openChat?.endsWith('@g.us') ? option('read', 'Delete after read receipt') : null,
+				h('button', { onclick: close }, 'Cancel')),
+			h('p', {}, 'View once supports photos, videos and Ogg voice notes. Text is sent as a picture.'),
+			h('p', {}, 'Other files in direct chats can be sent normally and deleted on a read receipt. This can fail and does not prevent saving.')]
+	})
+}
+
+// WhatsApp has no native view-once text. Render locally and never send a plaintext caption.
+async function textPhoto(text: string): Promise<File> {
+	const canvas = document.createElement('canvas')
+	canvas.width = 1080
+	const ctx = canvas.getContext('2d')!
+	const font = '42px "Segoe UI", sans-serif'
+	ctx.font = font
+	const lines: string[] = []
+	const segmenter = new Intl.Segmenter()
+	for (const paragraph of text.split('\n')) {
+		if (lines.length >= 80) throw new Error('Text too long for one image.')
+		let line = ''
+		for (const { segment } of segmenter.segment(paragraph)) {
+			if (ctx.measureText(line + segment).width > 950) {
+				lines.push(line)
+				line = ''
+			}
+			line += segment
+			if (lines.length > 80) throw new Error('Text too long for one image.')
+		}
+		lines.push(line)
+	}
+	if (lines.length > 80) throw new Error('Text too long for one image.')
+	canvas.height = Math.max(440, 128 + lines.length * 60)
+	ctx.fillStyle = '#0a1612'
+	ctx.fillRect(0, 0, canvas.width, canvas.height)
+	ctx.fillStyle = '#ffffff'
+	ctx.font = font
+	lines.forEach((line, i) => ctx.fillText(line, 64, (canvas.height - lines.length * 60) / 2 + 46 + i * 60))
+	const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/png'))
+	if (!blob) throw new Error('Could not prepare the View Once image.')
+	return new File([blob], 'message.png', { type: 'image/png' })
+}
+
 function setReply(m: MessageView) {
 	replyTarget = { id: m.id, senderName: m.fromMe ? 'You' : m.senderName, text: m.text }
 	renderComposeStrips()
@@ -1276,6 +1331,7 @@ function clearReply() {
 }
 
 function setAttachment(file: File) {
+	if (sending.has(draftKey())) return
 	if (file.size > 25 * 1024 * 1024) {
 		toast('File exceeds the 25 MB limit.', 'warn')
 		return
@@ -1410,6 +1466,7 @@ function initStaticControls() {
 		)
 	)
 
+	$('send-mode').addEventListener('click', chooseMode)
 	$('emoji-toggle').addEventListener('click', () => {
 		emojiBar.hidden = !emojiBar.hidden
 	})
@@ -1465,28 +1522,40 @@ function initStaticControls() {
 		e.preventDefault()
 		const a = cur()
 		if (!a || !openChat) return
+		if (composeInput.disabled) return
 		const text = composeInput.value
+		const mode = sendMode
+		if (mode === 'read' && !pendingFile) return toast('Attach a file or change the send mode.', 'warn')
+		if (mode !== 'normal' && pendingFile?.type.startsWith('audio/') && text.trim()) return toast('Remove the voice note caption first.', 'warn')
 		const replyId = replyTarget?.id
 		if (!pendingFile && !text.trim()) return
 		// The user may switch chats while this sends (uploads can take a while): remember which chat it was.
 		const sentKey = draftKey()
+		sending.add(sentKey)
 		const sentAcc = a.id
 		const sentChat = openChat
 
 		const sendBtn = $<HTMLButtonElement>('compose-send')
 		composeInput.disabled = true
 		sendBtn.disabled = true
+		$<HTMLButtonElement>('attach-btn').disabled = true
 		let ok: boolean | undefined
 		let captionFailed = false
 		if (pendingFile) {
-			const result = await guard(api.sendMedia(a.id, openChat, pendingFile, text.trim() || undefined, replyId))
+			const result = await guard(api.sendMedia(a.id, openChat, pendingFile, text.trim() || undefined, replyId, mode))
 			ok = !!result
 			captionFailed = result?.captionSent === false
+		} else if (mode === 'once') {
+			ok = !!await guard(textPhoto(text).then(file => api.sendMedia(sentAcc, sentChat, file, undefined, replyId, mode)))
 		} else {
 			ok = await guard(api.send(a.id, openChat, text, replyId).then(() => true))
 		}
-		composeInput.disabled = false
-		sendBtn.disabled = false
+		sending.delete(sentKey)
+		if (draftKey() === sentKey) {
+			composeInput.disabled = cur()?.state !== 'open'
+			sendBtn.disabled = composeInput.disabled
+			$<HTMLButtonElement>('attach-btn').disabled = composeInput.disabled
+		}
 		if (ok) {
 			if (captionFailed) {
 				drafts.set(sentKey, text)
@@ -1502,6 +1571,7 @@ function initStaticControls() {
 					autoGrowTextarea(composeInput)
 					clearReply()
 				}
+				setSendMode('normal')
 				clearAttachment()
 			}
 		}
@@ -1518,13 +1588,19 @@ let pendingFullSidebarRefresh = false
 function connectEvents() {
 	const es = new EventSource('/api/events')
 	// The server drops focus when the last event stream closes; re-report it after every (re)connect.
-	es.addEventListener('open', () => reportFocus())
+	let connected = false
+	es.addEventListener('open', () => {
+		reportFocus()
+		if (connected) void renderAll()
+		connected = true
+	})
 	es.addEventListener('refresh', ev => {
 		const { acc, chat } = JSON.parse((ev as MessageEvent).data) as { acc: string; chat?: string }
 		if (!chat) pendingFullSidebarRefresh = true
 		if (acc === current && (!chat || chat === openChat)) pendingChatRefresh = true
-		clearTimeout(refreshTimer)
+		if (refreshTimer !== undefined) return
 		refreshTimer = window.setTimeout(async () => {
+			refreshTimer = undefined
 			const full = pendingFullSidebarRefresh
 			const refreshOpen = pendingChatRefresh
 			pendingFullSidebarRefresh = false
@@ -1550,6 +1626,16 @@ function connectEvents() {
 	es.addEventListener('toast', ev => {
 		const { acc, text, level } = JSON.parse((ev as MessageEvent).data) as { acc: string; text: string; level: 'info' | 'warn' }
 		toast(`${acc}: ${text}`, level)
+	})
+	es.addEventListener('notification', ev => {
+		if (!('Notification' in window) || Notification.permission !== 'granted') return
+		const { acc, chat, title, body } = JSON.parse((ev as MessageEvent).data)
+		const n = new Notification(title, { body })
+		n.onclick = async () => {
+			window.focus()
+			if (current !== acc) await selectAccount(acc)
+			await selectChat(chat)
+		}
 	})
 	es.addEventListener('open-chat', async ev => {
 		const { acc, chat } = JSON.parse((ev as MessageEvent).data) as { acc: string; chat: string }

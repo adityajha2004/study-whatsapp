@@ -39,8 +39,8 @@ function createWindow(authUrl: string) {
 		height: 820,
 		minWidth: 880,
 		minHeight: 560,
-		title: 'Study WhatsApp',
-		backgroundColor: '#111b21',
+		title: 'WhatsApp X',
+		backgroundColor: '#000000',
 		autoHideMenuBar: true,
 		webPreferences: {
 			contextIsolation: true,
@@ -78,11 +78,11 @@ app.whenReady().then(async () => {
 	try {
 		acquireDataLock('desktop app')
 	} catch (e) {
-		dialog.showErrorBox('Study WhatsApp', (e as Error).message)
+		dialog.showErrorBox('WhatsApp X', (e as Error).message)
 		app.quit()
 		return
 	}
-	app.setAppUserModelId('Study WhatsApp')
+	app.setAppUserModelId('com.adityajha.studywhatsapp')
 	manager.bootSavedAccounts()
 	running = await startServer(manager, {
 		port: 0, // ephemeral localhost port for Electron shell

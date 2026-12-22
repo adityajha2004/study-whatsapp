@@ -118,10 +118,13 @@ export class AccountManager extends EventEmitter {
 				void acc.markRead(m.chat)
 				return
 			}
+			if (!acc.listed(acc.policy.notifyChats, m.chat) || !acc.visible(m)) return
 			const chatName = acc.displayName(m.chat)
 			const who = isJidGroup(m.chat) ? `${m.pushName ?? acc.displayName(m.sender)} @ ${chatName}` : chatName
-			const preview = m.isViewOnce ? `[One-time] ${m.text}` : m.text
-			this.hooks.onNotify?.(`${who} · ${id}`, preview.slice(0, 140), () => this.push('open-chat', { acc: id, chat: m.chat }))
+			const title = who + ' · ' + id
+			const body = m.isViewOnce || m.expiresAt ? 'New message' : m.text.slice(0, 140)
+			if (this.hooks.onNotify) this.hooks.onNotify(title, body, () => this.push('open-chat', { acc: id, chat: m.chat }))
+			else this.push('notification', { acc: id, chat: m.chat, title, body })
 		})
 		acc.on('held', () => this.refresh(id))
 		acc.on('call', (a: CallAttempt) => {
@@ -171,13 +174,13 @@ export class AccountManager extends EventEmitter {
 
 	accountView(a: Account): AccountView {
 		let unread = 0
-		for (const msgs of a.messages.values()) unread += msgs.filter(m => !m.readLocally).length
+		for (const msgs of a.messages.values()) unread += msgs.filter(m => !m.readLocally && a.visible(m)).length
 		return {
 			id: a.id,
 			state: a.state,
 			me: a.sock?.user?.id?.split(':')[0].split('@')[0],
 			studyMode: a.policy.studyMode,
-			heldCount: [...a.held.values()].reduce((n, m) => n + m.length, 0),
+			heldCount: [...a.held.values()].reduce((n, m) => n + m.filter(x => a.visible(x)).length, 0),
 			blockedCallsSinceStudy: this.studySession.get(a.id)?.blocked ?? 0,
 			unread,
 			contactCount: a.contacts.size,
@@ -185,16 +188,10 @@ export class AccountManager extends EventEmitter {
 		}
 	}
 
-	private async inList(a: Account, list: string[], jid: string) {
-		if (isJidGroup(jid)) return list.includes(a.canonicalJid(jid))
-		const ids = await a.identities(jid)
-		return list.some(j => ids.has(j))
-	}
-
 	async chatView(a: Account, rawJid: string): Promise<ChatView> {
 		const jid = a.canonicalJid(rawJid)
-		const msgs = a.messages.get(jid) ?? []
-		const held = a.held.get(jid) ?? []
+		const msgs = (a.messages.get(jid) ?? []).filter(m => a.visible(m))
+		const held = (a.held.get(jid) ?? []).filter(m => a.visible(m))
 		const last = msgs[msgs.length - 1]
 		const meta = a.knownChats.get(jid)
 		const group = a.groups.get(jid)
@@ -204,16 +201,10 @@ export class AccountManager extends EventEmitter {
 			lastText = `${held.length} held message(s)`
 		} else if (last) {
 			const prefix = last.isDeleted ? '[Deleted] ' : last.isViewOnce ? '[One-time] ' : ''
-			lastText = `${prefix}${last.text}`
+			lastText = prefix + (last.text || last.media?.originalName || last.media?.kind || 'Message')
 		} else if (isGroup) {
 			lastText = group?.participantCount ? `Group · ${group.participantCount} participants` : 'Group'
 		}
-		const [receipts, callsAllowed, callsBlocked, hold] = await Promise.all([
-			this.inList(a, a.policy.receiptAllowlist, jid),
-			this.inList(a, a.policy.calls.allowlist, jid),
-			this.inList(a, a.policy.calls.blocklist, jid),
-			this.inList(a, a.policy.holdChats, jid)
-		])
 		return {
 			jid,
 			name: a.displayName(jid),
@@ -224,10 +215,12 @@ export class AccountManager extends EventEmitter {
 			lastTs: last?.ts ?? meta?.lastTs ?? 0,
 			unread: msgs.filter(m => !m.readLocally).length,
 			held: held.length,
-			receipts,
-			callsAllowed,
-			callsBlocked,
-			hold
+			receipts: a.listed(a.policy.receiptAllowlist, jid),
+			callsAllowed: a.listed(a.policy.calls.allowlist, jid),
+			callsBlocked: a.listed(a.policy.calls.blocklist, jid),
+			hold: a.listed(a.policy.holdChats, jid),
+			notify: a.listed(a.policy.notifyChats, jid),
+			minutes: a.timerMinutes(jid)
 		}
 	}
 
@@ -239,7 +232,8 @@ export class AccountManager extends EventEmitter {
 			...a.groups.keys()
 		])
 		const list = await Promise.all([...jids].filter(j => !a.isMe(j)).map(jid => this.chatView(a, jid)))
-		return list.sort((x, y) => y.lastTs - x.lastTs || x.name.localeCompare(y.name))
+		return list.filter(c => c.lastText || c.held || !(a.messages.get(c.jid)?.length || a.held.get(c.jid)?.length))
+			.sort((x, y) => y.lastTs - x.lastTs || x.name.localeCompare(y.name))
 	}
 
 	contactViews(a: Account): ContactView[] {
@@ -259,7 +253,7 @@ export class AccountManager extends EventEmitter {
 	groupViews(a: Account): GroupView[] {
 		return [...a.groups.values()]
 			.map(g => {
-				const msgs = a.messages.get(g.jid) ?? []
+				const msgs = (a.messages.get(g.jid) ?? []).filter(m => a.visible(m))
 				const lastTs = msgs[msgs.length - 1]?.ts ?? a.knownChats.get(g.jid)?.lastTs ?? 0
 				return {
 					jid: g.jid,
@@ -289,6 +283,9 @@ export class AccountManager extends EventEmitter {
 			ts: m.ts,
 			readLocally: m.readLocally,
 			status: m.status,
+			expiresAt: m.expiresAt,
+			deleteOnRead: m.deleteOnRead,
+			previewOnly: m.previewOnly,
 			...(m.media
 				? {
 						media: {
@@ -303,7 +300,7 @@ export class AccountManager extends EventEmitter {
 				: {}),
 			...(m.isViewOnce ? { isViewOnce: true } : {}),
 			...(m.isDeleted ? { isDeleted: true, deletedAt: m.deletedAt } : {}),
-			...(m.mediaRemoved ? { mediaRemoved: true } : {}),
+			...(m.mediaRemoved || m.unavailable ? { mediaRemoved: true } : {}),
 			...(reactionCounts.size
 				? { reactions: [...reactionCounts.entries()].map(([emoji, count]) => ({ emoji, count })) }
 				: {}),
@@ -326,7 +323,7 @@ export class AccountManager extends EventEmitter {
 			studyMode: p.studyMode,
 			callMode: p.calls.mode,
 			allowUnknown: p.calls.allowUnknown,
-			syncHistoryMessages: p.syncHistoryMessages,
+			hidePromotions: p.hidePromotions,
 			receiptAllowlist: named(p.receiptAllowlist),
 			callAllowlist: named(p.calls.allowlist),
 			callBlocklist: named(p.calls.blocklist),
@@ -377,7 +374,7 @@ export class AccountManager extends EventEmitter {
 	getMessages(acc: string, chat: string): MessageView[] {
 		const a = this.get(acc)
 		const canon = a.canonicalJid(chat)
-		return (a.messages.get(canon) ?? []).slice(-400).map(m => this.messageView(a, m))
+		return (a.messages.get(canon) ?? []).filter(m => a.visible(m)).slice(-400).map(m => this.messageView(a, m))
 	}
 
 	async setFocus(focused: boolean) {
@@ -402,7 +399,7 @@ export class AccountManager extends EventEmitter {
 		acc: string,
 		chat: string,
 		buffer: Buffer,
-		opts: { fileName: string; mimetype: string; caption?: string; replyToId?: string }
+		opts: { fileName: string; mimetype: string; caption?: string; replyToId?: string; viewOnce?: boolean; deleteOnRead?: boolean }
 	) {
 		return this.get(acc).sendMedia(chat, buffer, opts)
 	}
@@ -413,14 +410,11 @@ export class AccountManager extends EventEmitter {
 
 	async setListed(acc: string, list: PolicyList, chat: string, on: boolean) {
 		const a = this.get(acc)
-		const target =
-			list === 'receipt'
-				? a.policy.receiptAllowlist
-				: list === 'call-allow'
-					? a.policy.calls.allowlist
-					: list === 'call-block'
-						? a.policy.calls.blocklist
-						: a.policy.holdChats
+		const target = {
+			receipt: a.policy.receiptAllowlist, 'call-allow': a.policy.calls.allowlist,
+			'call-block': a.policy.calls.blocklist, hold: a.policy.holdChats, notify: a.policy.notifyChats
+		}[list]
+		if (!Array.isArray(target) || typeof on !== 'boolean') throw new Error('Invalid chat setting.')
 		const ids = isJidGroup(chat) ? new Set([a.canonicalJid(chat)]) : await a.identities(chat)
 		for (const j of ids) {
 			const i = target.indexOf(j)
@@ -444,10 +438,26 @@ export class AccountManager extends EventEmitter {
 		this.refresh(acc)
 	}
 
-	setSyncHistory(acc: string, on: boolean) {
-		this.get(acc).policy.syncHistoryMessages = !!on
+	setPromotions(acc: string, hide: boolean) {
+		if (typeof hide !== 'boolean') throw new Error('Invalid filter setting.')
+		this.get(acc).policy.hidePromotions = hide
 		savePolicy(this.policy)
 		this.refresh(acc)
+	}
+
+	setTimer(acc: string, chat: string, minutes: number) {
+		if (!Number.isFinite(minutes) || (minutes !== 0 && minutes < 0.5) || Date.now() + minutes * 60_000 > 8.64e15) {
+			throw new Error('Enter at least 0.5 minutes, or 0 to turn off.')
+		}
+		const a = this.get(acc)
+		const jid = a.canonicalJid(chat)
+		if (!jid || !/^(?:\d+(?:-\d+)?)@(?:s\.whatsapp\.net|lid|g\.us)$/.test(jid)) throw new Error('Invalid chat.')
+		const since = Math.floor(Date.now() / 1000) * 1000
+		const rules = a.policy.timers[jid] ??= a.policy.timers[a.contacts.get(jid)?.lid ?? ''] ?? []
+		if (rules.at(-1)?.minutes === minutes) return
+		rules.push({ since, minutes })
+		savePolicy(this.policy)
+		this.refresh(acc, jid)
 	}
 
 	setStudy(acc: string, on: boolean): StudySummary | null {
@@ -491,7 +501,7 @@ export class AccountManager extends EventEmitter {
 
 	getReceipts(acc: string): ReceiptView[] {
 		const a = this.get(acc)
-		const text = (chat: string, id: string) => a.messages.get(a.canonicalJid(chat))?.find(m => m.id === id)?.text
+		const text = (chat: string, id: string) => a.messages.get(a.canonicalJid(chat))?.find(m => m.id === id && a.visible(m))?.text
 		return a.log
 			.read('receipts')
 			.slice(-200)

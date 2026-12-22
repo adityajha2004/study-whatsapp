@@ -33,7 +33,7 @@ const running = await startServer(manager, {
 	webDir: path.join(here, 'web')
 })
 
-console.log(`Study WhatsApp (Browser mode) running at:\n  ${running.authUrl}`)
+console.log(`WhatsApp X (Browser mode) running at:\n  ${running.authUrl}`)
 console.log('Press Ctrl+C to stop.')
 
 if (process.env.NO_OPEN !== '1') {

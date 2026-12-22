@@ -25,8 +25,9 @@ export interface AccountPolicy {
 	studyMode: boolean
 	/** Connect this account automatically at startup. */
 	keepOnline: boolean
-	/** Import old chat history messages during initial link? False = sync only contacts & groups. */
-	syncHistoryMessages: boolean
+	notifyChats: string[]
+	hidePromotions: boolean
+	timers: Record<string, { since: number; minutes: number }[]>
 }
 
 export interface PolicyFile {
@@ -39,7 +40,9 @@ export const defaultPolicy = (): AccountPolicy => ({
 	holdChats: [],
 	studyMode: true,
 	keepOnline: true,
-	syncHistoryMessages: false
+	notifyChats: [],
+	hidePromotions: true,
+	timers: {}
 })
 
 /**
