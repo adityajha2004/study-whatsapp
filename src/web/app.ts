@@ -78,6 +78,7 @@ const api = {
 	setCallMode: (acc: string, mode: CallMode) => call<void>('setCallMode', acc, mode),
 	setAllowUnknown: (acc: string, on: boolean) => call<void>('setAllowUnknown', acc, on),
 	setPromotions: (acc: string, on: boolean) => call<void>('setPromotions', acc, on),
+	setPicture: (acc: string, picture: string | null) => call<void>('setPicture', acc, picture),
 	setTimer: (acc: string, chat: string, minutes: number) => call<void>('setTimer', acc, chat, minutes),
 	forward: (acc: string, chat: string, id: string, to: string) => call<void>('forward', acc, chat, id, to),
 	deleteMessage: (acc: string, chat: string, id: string) => call<void>('deleteMessage', acc, chat, id),
@@ -287,7 +288,7 @@ function renderRail() {
 					title: `${a.id}${a.me ? ` (+${a.me})` : ''} — ${a.state}`,
 					onclick: () => selectAccount(a.id)
 				},
-				initials(a.id),
+				a.picture ? h('img', { src: a.picture, alt: '' }) : initials(a.id),
 				h('span', { class: `dot ${a.state}` }),
 				a.unread ? h('span', { class: 'badge' }, a.unread > 99 ? '99+' : a.unread) : null
 			)
@@ -1063,6 +1064,13 @@ async function renderPanel() {
 			h(
 				'div',
 				{ class: 'setting' },
+				h('div', {}, 'Account picture', h('div', { class: 'sub' }, 'Shown only in this app, to tell your accounts apart.')),
+				a.picture ? h('button', { class: 'btn ghost', onclick: () => savePicture(a.id, null) }, 'Clear') : null,
+				h('button', { class: 'btn ghost', onclick: () => choosePicture(a.id) }, a.picture ? 'Change' : 'Choose')
+			),
+			h(
+				'div',
+				{ class: 'setting' },
 				h('div', {}, a.id, h('div', { class: 'sub' }, stateText[a.state])),
 				a.state === 'open'
 					? h('button', { class: 'btn danger', onclick: () => confirmLogout(a.id) }, 'Unlink')
@@ -1174,6 +1182,27 @@ function showQr(acc: string, dataUrl: string | null) {
 			h('button', { class: 'btn', onclick: () => { qrFor = null; close() } }, 'Close')
 		)
 	])
+}
+
+async function savePicture(acc: string, picture: string | null) {
+	await guard(api.setPicture(acc, picture))
+	await renderAll()
+}
+
+function choosePicture(acc: string) {
+	const input = h('input', { type: 'file', accept: 'image/*' })
+	input.onchange = async () => {
+		const file = input.files?.[0]
+		if (!file) return
+		const img = await createImageBitmap(file).catch(() => null)
+		if (!img) return toast('That file could not be opened as a picture. Try a JPG or PNG.', 'warn')
+		// Crop the middle square and shrink it to icon size.
+		const side = Math.min(img.width, img.height)
+		const canvas = h('canvas', { width: 96, height: 96 })
+		canvas.getContext('2d')!.drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, 96, 96)
+		await savePicture(acc, canvas.toDataURL('image/webp', 0.9))
+	}
+	input.click()
 }
 
 function confirmLogout(id: string) {

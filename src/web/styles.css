@@ -133,6 +133,11 @@ button {
 	background: var(--accent-soft);
 	color: var(--accent);
 }
+.acct img {
+	width: 38px;
+	height: 38px;
+	border-radius: 50%;
+}
 .acct .dot {
 	position: absolute;
 	right: -1px;

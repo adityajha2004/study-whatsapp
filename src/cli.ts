@@ -257,7 +257,7 @@ async function run(line: string) {
 			return console.log(`Study mode ${args[0]} for ${acc.id}: ${acc.policy.studyMode ? 'call and hold rules apply' : 'all calls ring, nothing held'}.`)
 		}
 		case 'policy':
-			return console.log(JSON.stringify(policyFor(need().id), null, 2))
+			return console.log(JSON.stringify({ ...policyFor(need().id), picture: undefined }, null, 2))
 		case 'quit':
 		case 'exit':
 			for (const a of accounts.values()) await a.disconnect()

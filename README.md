@@ -16,6 +16,7 @@ You will see your contacts, groups and messages from about the last hour. New me
 
 - **Study Mode:** keep chosen chats and calls quiet. When you turn it off, you see what you missed.
 - **Blue ticks:** choose who can see that you read their messages.
+- **Account pictures:** using more than one account? Give each its own picture in **Rules & Settings**, so you can tell them apart when switching.
 - **Alerts:** off for every chat at first. Turn them on for the chats you care about.
 - **Timer:** make new messages in a chat disappear after the time you set. Messages you receive start counting when you read them, so they cannot vanish before you see them.
 - **View once (①):** send a photo, video or voice note that can be opened once. Text is sent as a picture.

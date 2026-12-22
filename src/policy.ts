@@ -28,6 +28,8 @@ export interface AccountPolicy {
 	notifyChats: string[]
 	hidePromotions: boolean
 	timers: Record<string, { since: number; minutes: number }[]>
+	/** Small image (data URL) shown instead of the account's initials. Never sent to WhatsApp. */
+	picture?: string
 }
 
 export interface PolicyFile {

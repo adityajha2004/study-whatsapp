@@ -818,6 +818,24 @@ await test('A chat opened by its private ID counts as open after it is linked to
 	await manager.shutdown()
 })
 
+await test('An account picture is saved per account, can be cleared, and only accepts small images', async () => {
+	const manager = new AccountManager()
+	manager.registerAccount('pic-a', false)
+	manager.registerAccount('pic-b', false)
+	const picture = 'data:image/webp;base64,UklGRg=='
+	manager.setPicture('pic-a', picture)
+	for (const bad of ['data:image/svg+xml;base64,PHN2Zz4=', 'https://example.com/a.png', 'data:image/png;base64,' + 'A'.repeat(100_000), 5]) {
+		assert.throws(() => manager.setPicture('pic-a', bad as any), /Invalid picture/)
+	}
+	const restarted = new AccountManager()
+	assert.equal(restarted.accountView(restarted.registerAccount('pic-a', false)).picture, picture)
+	assert.equal(restarted.accountView(restarted.registerAccount('pic-b', false)).picture, undefined)
+	restarted.setPicture('pic-a', null)
+	assert.equal(new AccountManager().policyFor('pic-a').picture, undefined)
+	await manager.shutdown()
+	await restarted.shutdown()
+})
+
 await test('Malformed requests get an error and never stop the server', async () => {
 	const manager = new AccountManager()
 	const srv = await startServer(manager, { port: 0, webDir: path.resolve('dist/web') })

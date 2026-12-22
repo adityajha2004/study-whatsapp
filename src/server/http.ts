@@ -353,6 +353,8 @@ async function dispatch(m: AccountManager, action: string, args: any[]): Promise
 			return m.setAllowUnknown(args[0], args[1])
 		case 'setPromotions':
 			return m.setPromotions(args[0], args[1])
+		case 'setPicture':
+			return m.setPicture(args[0], args[1])
 		case 'setTimer':
 			return m.setTimer(args[0], args[1], args[2])
 		case 'forward':

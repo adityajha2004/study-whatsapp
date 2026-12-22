@@ -6,6 +6,8 @@ export type PolicyList = 'receipt' | 'call-allow' | 'call-block' | 'hold' | 'not
 
 export interface AccountView {
 	id: string
+	/** Data URL of the picture chosen for this account. */
+	picture?: string
 	state: AccountState
 	me?: string
 	studyMode: boolean

@@ -182,6 +182,7 @@ export class AccountManager extends EventEmitter {
 		}
 		return {
 			id: a.id,
+			picture: a.policy.picture,
 			state: a.state,
 			me: a.sock?.user?.id?.split(':')[0].split('@')[0],
 			studyMode: a.policy.studyMode,
@@ -454,6 +455,15 @@ export class AccountManager extends EventEmitter {
 	setPromotions(acc: string, hide: boolean) {
 		if (typeof hide !== 'boolean') throw new Error('Invalid filter setting.')
 		this.get(acc).policy.hidePromotions = hide
+		savePolicy(this.policy)
+		this.refresh(acc)
+	}
+
+	setPicture(acc: string, picture: string | null) {
+		if (picture !== null && !(typeof picture === 'string' && picture.length <= 100_000 && /^data:image\/(?:png|webp);base64,[A-Za-z0-9+/]+=*$/.test(picture))) {
+			throw new Error('Invalid picture.')
+		}
+		this.get(acc).policy.picture = picture ?? undefined
 		savePolicy(this.policy)
 		this.refresh(acc)
 	}
