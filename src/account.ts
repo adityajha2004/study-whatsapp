@@ -183,6 +183,8 @@ export class Account extends EventEmitter {
 	private readonly sendRules = new Map<string, { chat: string; minutes: number; deleteOnRead: boolean; status?: number }>()
 	private expiryTimer?: NodeJS.Timeout
 	private pendingRevokes = Promise.resolve()
+	/** Timed deletions WhatsApp has not accepted yet. Rebuilt from the 'expired' and 'revoked' logs. */
+	private readonly revokes = new Map<string, { chat: string; key: WAMessageKey }>()
 	private readonly deleted = new Map<string, number>()
 	private readonly incomingByChat = new Map<string, Promise<unknown>>()
 
@@ -201,11 +203,6 @@ export class Account extends EventEmitter {
 
 	get mediaDir() {
 		return path.join(this.dir, 'media')
-	}
-
-	/** Is this account's login saved on disk? */
-	get isLinked() {
-		return fs.existsSync(path.join(this.dir, 'auth', 'creds.json'))
 	}
 
 	// ---------- persistence ----------
@@ -236,7 +233,12 @@ export class Account extends EventEmitter {
 			}
 		} catch {}
 
-		for (const { chat, id } of this.log.read('expired')) this.expired.add(this.canonicalJid(chat) + '|' + id)
+		for (const { chat, id, revoke } of this.log.read('expired')) {
+			const key = this.canonicalJid(chat) + '|' + id
+			this.expired.add(key)
+			if (revoke) this.revokes.set(key, { chat, key: revoke })
+		}
+		for (const { chat, id } of this.log.read('revoked')) this.revokes.delete(this.canonicalJid(chat) + '|' + id)
 		const reads = new Set(this.log.read<{ ids: string[] }>('local-reads').flatMap(r => r.ids ?? []))
 		const released = new Set(this.log.read<{ ids: string[] }>('released').flatMap(r => r.ids ?? []))
 		const load = (stream: 'messages' | 'held') => {
@@ -310,7 +312,7 @@ export class Account extends EventEmitter {
 			if (isJidGroup(id) || id.endsWith('@broadcast') || id.endsWith('@newsletter')) continue
 			const lid = c.lid ? jidNormalizedUser(c.lid) : isLidUser(id) ? id : undefined
 			const pnJid = c.phoneNumber ? jidNormalizedUser(c.phoneNumber) : id.endsWith('@s.whatsapp.net') ? id : lid && this.lidToPn.get(lid)
-			if (lid && pnJid) this.mapIdentity(lid, pnJid, false)
+			if (lid && pnJid && this.mapIdentity(lid, pnJid, false)) changed = true
 			const key = pnJid ?? id
 			const prev = this.contacts.get(key)
 			const next: ContactInfo = {
@@ -479,6 +481,8 @@ export class Account extends EventEmitter {
 			}
 
 			const version = await getWaVersion()
+			// Removed or shut down while this was starting: don't open a socket nobody will close.
+			if (this.stopped) return
 			sock = makeWASocket({
 				auth: auth.state,
 				logger,
@@ -756,6 +760,16 @@ export class Account extends EventEmitter {
 		this.logRotateTimer = undefined
 	}
 
+	/** Unlink this PC and delete its login keys. While offline only the keys go: the phone can't be told. */
+	async logout() {
+		if (this.state === 'open') await this.sock!.logout()
+		else this.emit('status', 'WhatsApp is not connected. Also remove this PC in WhatsApp > Linked devices on your phone.')
+		await this.disconnect()
+		// disconnect() drops the socket, so its 'close' handler can't be relied on to do this.
+		fs.rmSync(path.join(this.dir, 'auth'), { recursive: true, force: true, maxRetries: 5 })
+		this.state = 'logged-out'
+	}
+
 	/** Rotate baileys.log -> baileys.log.1 when it grows past the cap so logs stay bounded. */
 	rotateLogIfLarge(maxBytes = DEFAULT_LOG_MAX_BYTES): boolean {
 		if (!Number.isFinite(maxBytes) || maxBytes < 0) return false
@@ -882,8 +896,9 @@ export class Account extends EventEmitter {
 
 	private readonly lidToPn = new Map<string, string>()
 
+	/** Returns true when the mapping is new. */
 	private mapIdentity(lid: string, pn: string, refresh = true) {
-		if (!isLidUser(lid) || !pn.endsWith('@s.whatsapp.net') || this.lidToPn.get(lid) === pn) return
+		if (!isLidUser(lid) || !pn.endsWith('@s.whatsapp.net') || this.lidToPn.get(lid) === pn) return false
 		this.lidToPn.set(lid, pn)
 		const old = this.contacts.get(lid)
 		const known = this.contacts.get(pn)
@@ -907,6 +922,7 @@ export class Account extends EventEmitter {
 		}
 		this.saveSoon()
 		if (refresh) this.emit('contacts-updated')
+		return true
 	}
 
 	/** Map LID -> PN JID when known, always normalizing device suffixes. */
@@ -1038,9 +1054,17 @@ export class Account extends EventEmitter {
 		const canon = this.canonicalJid(chat)
 		const list = this.messages.get(canon) ?? []
 		const unread = list.filter(m => !m.fromMe && !m.readLocally && this.visible(m))
-		unread.forEach(m => (m.readLocally = true))
 		if (!unread.length) return { local: 0, receiptSent: false }
+		for (const m of unread) {
+			m.readLocally = true
+			// Restart the full timer from now: expiresAt was counted from the time it was sent.
+			if (m.expiresAt) m.expiresAt += Date.now() - m.ts * 1000
+		}
 		this.log.append('local-reads', { chat: canon, ids: unread.map(m => m.id) })
+		if (unread.some(m => m.expiresAt)) {
+			this.saveTemporary()
+			this.scheduleExpiry()
+		}
 		this.emit('chat-updated', canon)
 		const keys = unread.map(m => m.key).filter(Boolean)
 		if (!keys.length || !this.sock || this.state !== 'open') return { local: unread.length, receiptSent: false }
@@ -1057,9 +1081,11 @@ export class Account extends EventEmitter {
 		if (m.fromMe) return !m.isDeleted
 		if (!this.policy.hidePromotions || isJidGroup(m.chat)) return true
 		const contact = this.contacts.get(m.chat)
-		const brand = [m.pushName, contact?.verifiedName, contact?.notify, this.chatNames.get(m.chat)]
+		const business = !!contact?.verifiedName || m.business
+		// The name you saved only counts for business accounts: a friend saved as "Jio Sharma" is not an ad.
+		const brand = [m.pushName, contact?.verifiedName, contact?.notify, (business || !contact?.name) && this.chatNames.get(m.chat)]
 			.some(n => n && /^(?:reliance\s*)?(?:jio(?:mart|fiber|airfiber|care|digital)?|lenskart)(?:\b|_)/i.test(n))
-		if (!brand && !contact?.verifiedName && !m.business) return true
+		if (!brand && !business) return true
 		if (/\b(?:otp|verification code|order (?:id|number|confirmed|shipped)|out for delivery|delivered|payment received|transaction|receipt|refund|appointment|recharge successful)\b/i.test(m.text)) return true
 		return !brand && !/(?:\b(?:offer|sale|discount|coupon|cashback|shop now|buy now|deal|promo code|unsubscribe)\b|%\s*off)/i.test(m.text)
 	}
@@ -1084,6 +1110,8 @@ export class Account extends EventEmitter {
 		let next = Infinity
 		let changed = false
 		for (const [key, m] of this.temporary) {
+			// A received message starts its timer when it is read (see markRead), so it can't vanish unseen.
+			if (!m.readLocally) continue
 			const read = m.deleteOnRead && (m.status === 'read' || m.status === 'played')
 			const deadline = read ? now : m.expiresAt ?? Infinity
 			if (deadline > now) {
@@ -1091,16 +1119,8 @@ export class Account extends EventEmitter {
 				continue
 			}
 			const revoke = !m.isDeleted && m.fromMe && (read || m.revokeOnExpiry)
-			if (revoke && this.state === 'open' && this.sock) {
-				const sock = this.sock
-				this.pendingRevokes = this.pendingRevokes.then(async () => {
-					if (this.sock !== sock || this.state !== 'open') throw new Error('Disconnected before deletion.')
-					await sock.sendMessage(m.chat, { delete: m.key })
-				}).catch(e => { this.emit('status', 'Timed deletion failed: ' + e) })
-			} else if (revoke) {
-				this.emit('status', 'Expired locally while offline. The recipient may still have a copy.')
-			}
-			this.log.append('expired', { chat: m.chat, id: m.id })
+			if (revoke) this.revokes.set(key, { chat: m.chat, key: m.key })
+			this.log.append('expired', { chat: m.chat, id: m.id, ...(revoke ? { revoke: m.key } : {}) })
 			this.expired.add(key)
 			this.temporary.delete(key)
 			this.retryMessages.delete(m.id)
@@ -1115,10 +1135,27 @@ export class Account extends EventEmitter {
 			changed = true
 		}
 		if (changed) this.saveTemporary()
+		this.sendRevokes()
 		if (Number.isFinite(next)) {
 			this.expiryTimer = setTimeout(() => this.scheduleExpiry(), Math.min(next - now, 2_147_483_647))
 			this.expiryTimer.unref()
 		}
+	}
+
+	/** Request every outstanding timed deletion. Anything not sent is retried on the next connection. */
+	private sendRevokes() {
+		this.pendingRevokes = this.pendingRevokes.then(async () => {
+			for (const [id, { chat, key }] of this.revokes) {
+				if (!this.sock || this.state !== 'open') return
+				try {
+					await this.sock.sendMessage(this.canonicalJid(chat), { delete: key })
+					this.revokes.delete(id)
+					this.log.append('revoked', { chat, id: key.id })
+				} catch (e) {
+					this.emit('status', 'Timed deletion failed and will be retried: ' + e)
+				}
+			}
+		})
 	}
 
 	private prepareSend(id: string, chat: string, deleteOnRead = false) {
@@ -1291,7 +1328,8 @@ export class Account extends EventEmitter {
 		const rule = pending?.chat === chat ? pending : undefined
 		const minutes = rule?.minutes ?? this.timerMinutes(chat, ts * 1000)
 		const expiresAt = minutes ? ts * 1000 + Math.round(minutes * 60_000) : undefined
-		if (expiresAt && expiresAt <= Date.now() && !rule) return
+		const readLocally = !!m.key.fromMe || (fromHistory && !unread)
+		if (expiresAt && expiresAt <= Date.now() && !rule && readLocally) return
 		// Replays after a reconnect would be dropped by insert() anyway: skip them before downloading media.
 		if ([this.messages, this.held].some(b => b.get(chat)?.some(x => x.id === msgId))) return
 		// Cache new live outgoing content for decryption retries. Protocol stanzas and reactions returned
@@ -1326,7 +1364,7 @@ export class Account extends EventEmitter {
 			...(forwardType ? { forwardBody: { [forwardType]: inner[forwardType] } } : {}),
 			...(!media && !forwardType && inner.conversation == null && !inner.extendedTextMessage ? { unsupported: true } : {}),
 			key: m.key,
-			readLocally: !!m.key.fromMe || (fromHistory && !unread),
+			readLocally,
 			status: m.key.fromMe ? 'sent' : undefined,
 			...(m.key.fromMe && typeof m.message.conversation === 'string' ? { retryTextOnly: true } : {}),
 			...(media ? { media } : {}),
@@ -1567,6 +1605,11 @@ export class Account extends EventEmitter {
 			reason
 		}
 		this.log.append('calls', { ...attempt, status: 'offer' })
+		// Delivered late and too old to still be ringing. A recent queued offer may be, so it still alerts.
+		if (allowed && c.offline && Date.now() - c.date.getTime() > 60_000) {
+			this.emit('status', `missed call from ${this.displayName(attempt.from)} at ${c.date.toLocaleString()}`)
+			return
+		}
 		// Blocked calls are logged silently (never send rejectCall, which alerts the caller).
 		this.emit(allowed ? 'call' : 'blocked-call', attempt)
 	}

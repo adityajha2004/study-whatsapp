@@ -47,7 +47,6 @@ function addAccount(id: string) {
 	acc.on('status', s => say(`[${id}] ${s}`))
 	acc.on('qr', (qr: string) => qrcode.generate(qr, { small: true }))
 	acc.on('message', (m: StoredMessage) => {
-		if (!acc.listed(acc.policy.notifyChats, m.chat)) return
 		const where = acc.displayName(m.chat)
 		const who = m.chat.endsWith('@g.us') ? ` · ${m.pushName ?? m.sender.split('@')[0]}` : ''
 		say(`[${id}] ✉ ${where}${who}: ${m.text.slice(0, 80)}`)
@@ -100,7 +99,7 @@ async function editList(acc: Account, list: string[], arg: string | undefined, a
 const fmtTime = (ts: number) => new Date(ts * 1000).toLocaleString()
 
 const HELP = `
-Accounts      add <name> | use <name> | accounts | logout <name> | forget <name> (never-linked only)
+Accounts      add <name> | use <name> | accounts | logout <name> | forget <name> (after logout)
 Chats         chats | show <chat> [n]          (show never sends a read receipt)
               read <chat>                       (marks read locally; sends receipt only if allowlisted)
               send <chat> <text>
@@ -136,8 +135,7 @@ async function run(line: string) {
 		case 'logout': {
 			const a = accounts.get(args[0])
 			if (!a) throw new Error(`No account "${args[0]}"`)
-			await a.sock?.logout()
-			await a.disconnect()
+			await a.logout()
 			return console.log(`Unlinked ${a.id}. Its data is still in ${path.join(DATA_DIR, 'accounts', a.id)}.`)
 		}
 		case 'chats': {

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -617,6 +618,7 @@ function fakeConnection(acc: InstanceType<typeof Account>) {
 	acc.sock = {
 		user: { id: '910000000000:1@s.whatsapp.net' },
 		signalRepository: { lidMapping: { getLIDForPN: async () => null } },
+		readMessages: async () => {},
 		sendMessage: async (jid: string, content: any, opts: any) => {
 			sent.push({ jid, content, opts })
 			if (content.delete) return
@@ -678,7 +680,7 @@ await test('Revokes before content, text and media forwarding, View Once, and ow
 	await manager.shutdown()
 })
 
-await test('Timers survive disable and restart, expire held and sent content and do not revive on replay', async () => {
+await test('Timers survive disable and restart, expire sent and read content and do not revive on replay', async () => {
 	const manager = new AccountManager()
 	const acc = manager.registerAccount('timers', false)
 	const sent = fakeConnection(acc)
@@ -707,7 +709,13 @@ await test('Timers survive disable and restart, expire held and sent content and
 		await (restored as any).pendingRevokes
 		assert.equal(requests.length, 1)
 		assert.equal(requests[0].content.delete.id, id)
-		assert.equal(restored.held.get(chat)?.length, 0)
+		// Never seen, so the held message is still there. Its 30 seconds start once it is read.
+		assert.equal(restored.held.get(chat)?.length, 1)
+		restored.release()
+		await restored.markRead(chat)
+		assert.equal(restored.messages.get(chat)?.find(m => m.id === 'held')?.expiresAt, base + 63000)
+		Date.now = () => base + 64000
+		;(restored as any).scheduleExpiry()
 		assert.deepEqual(restored.messages.get(chat)?.map(m => m.text), ['keep'])
 		assert.equal(restored.lookupMessageForRetry({ id, remoteJid: chat }), undefined)
 		await restored.disconnect()
@@ -731,6 +739,134 @@ await test('File delete-on-read waits for a read receipt, never delivery alone',
 	await (acc as any).pendingRevokes
 	assert.equal(sent[1].content.delete.id, key.id)
 	assert.equal(acc.messages.get(chat)?.length, 0)
+	await acc.disconnect()
+})
+
+await test('A deletion due while offline survives restarts and is sent once after reconnecting', async () => {
+	const policy = defaultPolicy()
+	policy.timers[chat] = [{ since: 0, minutes: 1 }]
+	const acc = new Account('offline-revoke', () => policy)
+	const sent = fakeConnection(acc)
+	await acc.sendText(chat, 'timed')
+	const id = sent[0].opts.messageId
+	await acc.disconnect()
+	const realNow = Date.now
+	try {
+		Date.now = () => realNow() + 120_000
+		await new Account('offline-revoke', () => policy).disconnect() // expires locally, still offline
+		const back = new Account('offline-revoke', () => policy)
+		assert.equal(back.messages.get(chat)?.length ?? 0, 0)
+		const requests = fakeConnection(back)
+		const send = back.sock!.sendMessage
+		back.sock!.sendMessage = (async () => { throw new Error('connection lost') }) as any
+		;(back as any).scheduleExpiry()
+		await (back as any).pendingRevokes
+		back.sock!.sendMessage = send
+		;(back as any).scheduleExpiry()
+		;(back as any).scheduleExpiry()
+		await (back as any).pendingRevokes
+		assert.deepEqual(requests.map(r => r.content.delete.id), [id])
+		await back.disconnect()
+		assert.equal((new Account('offline-revoke', () => policy) as any).revokes.size, 0)
+	} finally {
+		Date.now = realNow
+	}
+})
+
+await test('Timed messages that arrive late wait to be read, unless they were already read elsewhere', async () => {
+	const policy = defaultPolicy()
+	policy.timers[chat] = [{ since: 0, minutes: 1 }]
+	const acc = new Account('late-timer', () => policy)
+	await (acc as any).onMessage(incoming('late', 'sent an hour ago', now - 3600), true)
+	await (acc as any).onMessage(incoming('seen', 'read on phone', now - 3600), false, true, false)
+	assert.deepEqual(acc.messages.get(chat)?.map(m => m.id), ['late'])
+	await acc.markRead(chat)
+	const left = acc.messages.get(chat)![0].expiresAt! - Date.now()
+	assert.ok(left > 58_000 && left <= 60_000, String(left))
+	await acc.disconnect()
+})
+
+await test('A friend saved under a brand name is never filtered, and filtered messages stay viewable', async () => {
+	const manager = new AccountManager()
+	const acc = manager.registerAccount('promos', false)
+	acc.upsertContacts([{ id: chat, name: 'Jio Sharma' }, { id: other, name: 'Jio Care', verifiedName: 'Jio' }])
+	await (acc as any).onMessage({ ...incoming('friend', 'Call me, urgent'), pushName: 'Priya' }, true)
+	await (acc as any).onMessage(incoming('brand', 'Recharge today', now, other), true)
+	assert.equal(manager.getMessages('promos', chat).length, 1)
+	assert.equal(manager.getMessages('promos', other).length, 0)
+	assert.equal(manager.accountView(acc).hiddenCount, 1)
+	assert.deepEqual(manager.hiddenViews(acc).map(m => m.text), ['Recharge today'])
+	await manager.shutdown()
+})
+
+await test('A chat opened by its private ID counts as open after it is linked to a phone number', async () => {
+	const alerts: string[] = []
+	const manager = new AccountManager({ onNotify: (_t, body) => alerts.push(body), isFocused: () => true })
+	const acc = manager.registerAccount('mapping', false)
+	const lid = '445566@lid'
+	await (acc as any).onMessage(incoming('before', 'hi', now, lid), true)
+	await manager.openChat('mapping', lid)
+	let refreshed = false
+	acc.on('contacts-updated', () => (refreshed = true))
+	acc.upsertContacts([{ id: lid, lid, phoneNumber: chat }])
+	assert.ok(refreshed)
+	await manager.setListed('mapping', 'notify', chat, true)
+	await (acc as any).onMessage(incoming('after', 'reply'), true)
+	assert.equal((await manager.chatView(acc, lid)).jid, chat)
+	assert.equal((await manager.chatView(acc, lid)).unread, 0)
+	assert.deepEqual(alerts, [])
+	await manager.shutdown()
+})
+
+await test('Malformed requests get an error and never stop the server', async () => {
+	const manager = new AccountManager()
+	const srv = await startServer(manager, { port: 0, webDir: path.resolve('dist/web') })
+	const get = (url: string, headers = {}) => new Promise<number>((resolve, reject) => {
+		http.get({ host: '127.0.0.1', port: srv.port, path: url, headers }, res => { res.resume(); resolve(res.statusCode!) }).on('error', reject)
+	})
+	assert.equal(await get('//'), 400)
+	assert.equal(await get('/', { Cookie: 'x=100%' }), 401)
+	assert.equal(await get('/', { Cookie: `x=100%; swa_token=${srv.token}` }), 200)
+	await srv.close()
+})
+
+await test('Unlink deletes the login keys. An offline account can be removed, a connected one cannot', async () => {
+	const manager = new AccountManager()
+	const login = (id: string) => {
+		const acc = manager.registerAccount(id, false)
+		const auth = path.join(tmpDir, 'accounts', id, 'auth')
+		fs.mkdirSync(auth, { recursive: true })
+		fs.writeFileSync(path.join(auth, 'creds.json'), '{}')
+		return { acc, auth }
+	}
+	const { acc, auth } = login('unlink')
+	fakeConnection(acc)
+	await assert.rejects(manager.forget('unlink'), /Unlink it first/)
+	;(acc.sock as any).logout = async () => { throw new Error('no network') }
+	await assert.rejects(manager.logout('unlink'), /no network/)
+	assert.ok(fs.existsSync(auth), 'a failed unlink keeps the login so it can be retried')
+	;(acc.sock as any).logout = async () => {}
+	await manager.logout('unlink')
+	assert.equal(acc.state, 'logged-out')
+	assert.equal(fs.existsSync(auth), false)
+	await manager.forget('unlink')
+	login('offline')
+	await manager.forget('offline')
+	assert.equal(fs.existsSync(path.join(tmpDir, 'accounts', 'offline')), false)
+	await manager.shutdown()
+})
+
+await test('Old queued calls are logged without ringing. Live and just-missed ones still alert', async () => {
+	const acc = new Account('late-calls', defaultPolicy)
+	const rang: string[] = []
+	acc.on('call', c => rang.push(c.callId))
+	const offer = (id: string, ageMs: number, offline: boolean) =>
+		(acc as any).onCall({ id, from: chat, status: 'offer', date: new Date(Date.now() - ageMs), offline })
+	await offer('old', 3_600_000, true)
+	await offer('recent', 5_000, true)
+	await offer('live-clock-skew', 120_000, false)
+	assert.deepEqual(rang, ['recent', 'live-clock-skew'])
+	assert.equal(acc.log.read('calls').length, 3)
 	await acc.disconnect()
 })
 

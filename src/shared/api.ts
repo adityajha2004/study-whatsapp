@@ -12,6 +12,8 @@ export interface AccountView {
 	heldCount: number
 	blockedCallsSinceStudy: number
 	unread: number
+	/** Messages kept out of the chats by the promotions filter. */
+	hiddenCount: number
 	contactCount: number
 	groupCount: number
 }
@@ -50,6 +52,12 @@ export interface GroupView {
 	participantCount: number
 	lastTs: number
 	unread: number
+}
+
+export interface HiddenView {
+	name: string
+	text: string
+	ts: number
 }
 
 export interface MediaView {

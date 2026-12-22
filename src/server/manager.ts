@@ -11,6 +11,7 @@ import type {
 	ChatView,
 	ContactView,
 	GroupView,
+	HiddenView,
 	IncomingCallEvent,
 	MessageView,
 	PolicyList,
@@ -113,7 +114,7 @@ export class AccountManager extends EventEmitter {
 
 		acc.on('message', (m: StoredMessage) => {
 			const focused = this.hooks.isFocused ? this.hooks.isFocused() : this.clientFocused
-			const looking = this.active?.acc === id && this.active.chat === m.chat && focused
+			const looking = this.active?.acc === id && acc.canonicalJid(this.active.chat) === m.chat && focused
 			if (looking) {
 				void acc.markRead(m.chat)
 				return
@@ -174,7 +175,11 @@ export class AccountManager extends EventEmitter {
 
 	accountView(a: Account): AccountView {
 		let unread = 0
-		for (const msgs of a.messages.values()) unread += msgs.filter(m => !m.readLocally && a.visible(m)).length
+		let hiddenCount = 0
+		for (const m of [...a.messages.values()].flat()) {
+			if (a.visible(m)) unread += Number(!m.readLocally)
+			else if (!m.fromMe) hiddenCount++
+		}
 		return {
 			id: a.id,
 			state: a.state,
@@ -183,6 +188,7 @@ export class AccountManager extends EventEmitter {
 			heldCount: [...a.held.values()].reduce((n, m) => n + m.filter(x => a.visible(x)).length, 0),
 			blockedCallsSinceStudy: this.studySession.get(a.id)?.blocked ?? 0,
 			unread,
+			hiddenCount,
 			contactCount: a.contacts.size,
 			groupCount: a.groups.size
 		}
@@ -266,6 +272,15 @@ export class AccountManager extends EventEmitter {
 			.sort((x, y) => y.lastTs - x.lastTs || x.name.localeCompare(y.name))
 	}
 
+	/** Messages the promotions filter keeps out of the chats, newest first. */
+	hiddenViews(a: Account): HiddenView[] {
+		return [...a.messages.values()].flat()
+			.filter(m => !m.fromMe && !a.visible(m))
+			.sort((x, y) => y.ts - x.ts)
+			.slice(0, 200)
+			.map(m => ({ name: a.displayName(m.chat), text: m.text, ts: m.ts }))
+	}
+
 	messageView(a: Account, m: StoredMessage): MessageView {
 		const reactionCounts = new Map<string, number>()
 		if (m.reactions) {
@@ -283,7 +298,7 @@ export class AccountManager extends EventEmitter {
 			ts: m.ts,
 			readLocally: m.readLocally,
 			status: m.status,
-			expiresAt: m.expiresAt,
+			expiresAt: m.readLocally ? m.expiresAt : undefined,
 			deleteOnRead: m.deleteOnRead,
 			previewOnly: m.previewOnly,
 			...(m.media
@@ -352,9 +367,7 @@ export class AccountManager extends EventEmitter {
 	}
 
 	async logout(id: string) {
-		const a = this.get(id)
-		await a.sock?.logout().catch(() => {})
-		await a.disconnect()
+		await this.get(id).logout()
 		this.refresh(id)
 	}
 
@@ -362,7 +375,7 @@ export class AccountManager extends EventEmitter {
 		// The id becomes a folder path that is deleted below: only accept known, well-formed account names.
 		const a = /^[\w-]{1,32}$/.test(id) ? this.accounts.get(id) : undefined
 		if (!a) throw new Error(`No account "${id}"`)
-		if (a.isLinked) throw new Error(`"${id}" is still linked. Unlink it first.`)
+		if (a.state === 'open') throw new Error(`"${id}" is still linked. Unlink it first.`)
 		await a.disconnect()
 		this.accounts.delete(id)
 		delete this.policy.accounts[id]

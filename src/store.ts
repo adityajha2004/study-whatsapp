@@ -12,6 +12,7 @@ export type LogStream =
 	| 'released'
 	| 'deletes'
 	| 'expired'
+	| 'revoked'
 	| 'reactions'
 	| 'media-evicted'
 

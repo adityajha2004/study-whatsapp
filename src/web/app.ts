@@ -5,6 +5,7 @@ import type {
 	ChatView,
 	ContactView,
 	GroupView,
+	HiddenView,
 	IncomingCallEvent,
 	MessageView,
 	PolicyList,
@@ -39,6 +40,7 @@ const api = {
 	chat: (acc: string, jid: string) => call<ChatView>('chat', acc, jid),
 	contacts: (acc: string) => call<ContactView[]>('contacts', acc),
 	groups: (acc: string) => call<GroupView[]>('groups', acc),
+	hidden: (acc: string) => call<HiddenView[]>('hidden', acc),
 	syncContacts: (acc: string) => call<{ before: number; after: number }>('syncContacts', acc),
 	syncGroups: (acc: string) => call<{ before: number; after: number }>('syncGroups', acc),
 	messages: (acc: string, chat: string) => call<MessageView[]>('messages', acc, chat),
@@ -122,7 +124,7 @@ let groups: GroupView[] = []
 let tab: 'all' | 'unread' | 'contacts' | 'groups' = 'all'
 let filter = ''
 let syncing = false
-let panel: null | 'calls' | 'receipts' | 'held' | 'settings' = null
+let panel: null | 'calls' | 'receipts' | 'held' | 'hidden' | 'settings' = null
 let qrFor: string | null = null
 let callModeCache: CallMode = 'blocklist'
 const drafts = new Map<string, string>()
@@ -384,6 +386,9 @@ function renderSidebarHeader() {
 						'📞',
 						a.blockedCallsSinceStudy ? h('span', { class: 'mini-dot' }) : null
 					),
+					a.hiddenCount
+						? h('button', { class: 'icon-btn', title: `Hidden promotions (${a.hiddenCount})`, 'aria-label': `Hidden promotions (${a.hiddenCount})`, onclick: () => showPanel('hidden') }, '🏷️')
+						: null,
 					h('button', { class: 'icon-btn', title: 'Read receipts log', onclick: () => showPanel('receipts') }, '✓✓'),
 					h('button', { class: 'icon-btn', title: 'Rules & Settings', onclick: () => showPanel('settings') }, '⚙️')
 				)
@@ -565,9 +570,10 @@ async function selectChat(jid: string) {
 	setSendMode('normal')
 	clearReply()
 	clearAttachment()
-	const r = await guard(api.openChat(current, jid))
-
+	// Swap the draft before waiting on the network, or Enter would send the old chat's text to this one.
 	input.value = drafts.get(draftKey()) ?? ''
+	autoGrowTextarea(input)
+	const r = await guard(api.openChat(current, jid))
 
 	await loadSidebarData()
 	renderSidebarHeader()
@@ -605,6 +611,16 @@ async function renderChat(forceScrollBottom = false) {
 
 	const [c, msgs] = await Promise.all([api.chat(a.id, chat), api.messages(a.id, chat)])
 	if (version !== chatRenderVersion || current !== a.id || openChat !== chat) return
+	// WhatsApp linked this chat to a phone number, which changed its ID. Follow it, or updates stop matching.
+	// While a message is sending, wait: the submit handler still needs the old ID and renders again after.
+	if (c.jid !== chat && !sending.has(draftKey())) {
+		const draft = drafts.get(draftKey())
+		drafts.delete(draftKey())
+		openChat = c.jid
+		if (draft) drafts.set(draftKey(), draft)
+		if (lastRenderedChatKey === `${a.id}|${chat}`) lastRenderedChatKey = `${a.id}|${c.jid}`
+		renderSidebarList()
+	}
 	const name = c?.name ?? chat.split('@')[0]
 	const isGroup = c?.isGroup ?? chat.endsWith('@g.us')
 
@@ -661,7 +677,7 @@ async function renderChat(forceScrollBottom = false) {
 	if (lightbox && !msgs.some(m => m.media?.url === lightbox.getAttribute('src'))) $('modal-root').replaceChildren()
 	const listEl = $('chat-messages')
 	const nearBottom = forceScrollBottom || listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 90
-	patchMessages(listEl, `${a.id}|${chat}`, msgs, isGroup)
+	patchMessages(listEl, `${a.id}|${openChat}`, msgs, isGroup)
 	if (nearBottom) listEl.scrollTop = listEl.scrollHeight
 
 	// Update compose metadata without touching textarea value or focus!
@@ -948,7 +964,7 @@ async function renderPanel() {
 		return
 	}
 	el.hidden = false
-	const titles = { calls: 'Call Log', receipts: 'Receipts Received', held: 'Held Messages', settings: 'Rules & Settings' }
+	const titles = { calls: 'Call Log', receipts: 'Receipts Received', held: 'Held Messages', hidden: 'Hidden Promotions', settings: 'Rules & Settings' }
 	let body: Node[] = []
 
 	if (panel === 'calls') {
@@ -983,6 +999,13 @@ async function renderPanel() {
 				h('div', { class: 'setting' }, h('div', {}, c.name, h('div', { class: 'sub' }, `${c.held} held`)), h('button', { class: 'btn ghost', onclick: () => release(c.jid) }, 'Release'))
 			),
 			held.length ? h('button', { class: 'btn', onclick: () => release() }, 'Release all') : h('div', { class: 'empty' }, 'Nothing held right now.')
+		]
+	} else if (panel === 'hidden') {
+		body = [
+			h('p', { class: 'sub' }, 'These look like ads, so they are not shown in your chats. To show them, turn off Hide promotions in Rules & Settings.'),
+			...(await api.hidden(a.id)).map(m =>
+				h('div', { class: 'line' }, h('div', {}, h('b', {}, m.name), ` · ${m.text}`), h('div', { class: 'sub' }, new Date(m.ts * 1000).toLocaleString()))
+			)
 		]
 	} else {
 		const p = await api.policy(a.id)
@@ -1030,7 +1053,7 @@ async function renderPanel() {
 			h(
 				'div',
 				{ class: 'setting' },
-				h('div', {}, 'Hide promotions', h('div', { class: 'sub' }, 'Filter Jio, Lenskart and likely business offers. Turn off to see them again.')),
+				h('div', {}, 'Hide promotions', h('div', { class: 'sub' }, 'Filter Jio, Lenskart and likely business offers. Use 🏷️ above your chats to see what was hidden.')),
 				h('button', { class: `switch${p.hidePromotions ? ' on' : ''}`, 'aria-label': 'Hide promotions', onclick: async () => { await guard(api.setPromotions(a.id, !p.hidePromotions)); await renderAll() } })
 			),
 			...people('Send blue ticks (read receipts)', p.receiptAllowlist, 'receipt'),
@@ -1169,7 +1192,7 @@ function confirmLogout(id: string) {
 function forget(id: string) {
 	modal(close => [
 		h('h3', {}, `Remove "${id}"?`),
-		h('p', {}, 'Permanently deletes local messages, cached media, logs, and rules for this account.'),
+		h('p', {}, 'Permanently deletes local messages, cached media, logs, and rules for this account. If this PC is still listed under Linked devices on your phone, remove it there too.'),
 		h(
 			'div',
 			{ class: 'actions' },
@@ -1207,9 +1230,9 @@ function timerDialog(acc: string, c: ChatView) {
 		}
 		return [h('form', { onsubmit: (e: Event) => { e.preventDefault(); void save(input.valueAsNumber) } },
 			h('h3', {}, 'Disappearing messages'),
-			h('p', {}, 'New messages disappear here after this many minutes. Enter 0.5 for 30 seconds. Earlier timers keep running.'),
+			h('p', {}, 'New messages disappear here after this many minutes. Enter 0.5 for 30 seconds. Messages you receive start counting when you read them. Earlier timers keep running.'),
 			input,
-			h('p', {}, 'For messages sent here, the app also requests deletion from WhatsApp if online at expiry. Others may keep copies.'),
+			h('p', {}, 'For messages sent here, the app also asks WhatsApp to delete them when the time is up, or once it reconnects. Others may keep copies.'),
 			h('div', { class: 'actions' },
 				h('button', { type: 'button', class: 'btn ghost', onclick: close }, 'Cancel'),
 				c.minutes ? h('button', { type: 'button', class: 'btn ghost', onclick: () => save(0) }, 'Turn off') : null,
@@ -1522,7 +1545,7 @@ function initStaticControls() {
 		e.preventDefault()
 		const a = cur()
 		if (!a || !openChat) return
-		if (composeInput.disabled) return
+		if (composeInput.disabled || sending.has(draftKey())) return
 		const text = composeInput.value
 		const mode = sendMode
 		if (mode === 'read' && !pendingFile) return toast('Attach a file or change the send mode.', 'warn')
@@ -1575,6 +1598,7 @@ function initStaticControls() {
 				clearAttachment()
 			}
 		}
+		void renderChat()
 		composeInput.focus()
 	})
 }

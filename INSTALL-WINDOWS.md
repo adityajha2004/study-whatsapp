@@ -5,8 +5,10 @@ This guide is for someone who has never used Git or a command line. You need a W
 ## Install the Windows app
 
 1. Close any running copy before installing. The installer is unsigned. Only run a build you trust.
-2. Open **WhatsApp-X-Setup-2.1.0-x64.exe** from the local build folder or a [release](https://github.com/adityajha2004/study-whatsapp/releases) that lists that exact file. A release with a different filename may be the previous version.
-3. Follow the wizard and open **WhatsApp X**. If your linked account is already present, skip the QR steps.
+2. Open the [latest release](https://github.com/adityajha2004/study-whatsapp/releases/latest). Under **Assets**, download the file ending in **-x64.exe** and open it.
+   - `WhatsApp-X-Setup-…` is the current app.
+   - `Study-WhatsApp-Setup-…` is the older version, with the old name and without some features in the README. If that is the only file there and you want the newest features, use [Option B](#option-b-run-the-source-zip-no-git-but-requires-nodejs) instead.
+3. Follow the wizard and open the app. If your linked account is already present, skip the QR steps.
 
 ### Link your own WhatsApp account
 
@@ -22,14 +24,14 @@ Your own account is required; no WhatsApp login is included in the download. Thi
 ### Everyday use
 
 - The app runs locally on your PC and connects to WhatsApp through Baileys. Keep the app open to receive updates.
-- Use the **Rules & Settings** button (gear icon) to change Study Mode, call alerts, read receipts, and promotion filtering. **Alerts** and **Timer** are in the chat header. Read the [chat controls and privacy limits](README.md#chat-controls) before using timers or View Once.
+- Use the **Rules & Settings** button (gear icon) to change Study Mode, call alerts, read receipts, and promotion filtering. **Alerts** and **Timer** are in the chat header. Read [what each control does](README.md#what-you-can-do) before using timers or View Once.
 - Calls are alerted or silenced here; answer an allowed call on your phone or official WhatsApp Desktop.
 - Files, messages, and login keys are saved on **your PC** in `%APPDATA%\WhatsApp X\data`. Upgrades reuse existing `%APPDATA%\Study WhatsApp\data` or `%APPDATA%\study-whatsapp\data` folders. Treat these folders as private. Do not upload it, include it in a ZIP, or send it to another tester.
 
 ### Update, unlink, or remove
 
 - **Update:** Download the newer installer from the Releases page and run it. Your local account data is kept in your Windows profile.
-- **Unlink an account:** In the app's **Rules & Settings**, select **Unlink** for that account. You can also remove this PC from **Linked devices** in WhatsApp on your phone.
+- **Unlink an account:** In the app's **Rules & Settings**, select **Unlink** for that account. If the account is not connected, choose **Remove** instead, which also deletes its saved messages from this PC. You can also remove this PC from **Linked devices** in WhatsApp on your phone.
 - **Uninstall the app:** Open **Windows Settings → Apps → Installed apps**, find **WhatsApp X**, and choose **Uninstall**. Uninstalling does not necessarily erase your private account data. To remove it too, first unlink the device from WhatsApp on your phone, close the app, then press **Win + R**, open the profile folder listed above, verify it belongs to this app and delete it. This permanently deletes its local messages, media, and login keys.
 
 ### If something does not work
@@ -38,7 +40,7 @@ Your own account is required; no WhatsApp login is included in the download. Thi
 | --- | --- |
 | No QR code | Check internet access, wait a few seconds, then click **Refresh QR**. |
 | QR code expired | Click **Refresh QR** and scan the new code. |
-| Connected but chats look sparse | New links import only the last hour of history supplied by WhatsApp. Turn off **Hide promotions** in Rules & Settings to check filtered chats. |
+| Connected but chats look sparse | New links import only the last hour of history supplied by WhatsApp. Click **🏷️** above your chats to see messages hidden as promotions. |
 | App says another copy is running | Close the other WhatsApp X window. If needed, restart Windows and open one copy. |
 | Windows blocked the installer | Confirm you downloaded the release asset from this repository. The release is unsigned, so Windows may display an unknown-publisher warning. |
 | App still will not start | Open a [GitHub issue](https://github.com/adityajha2004/study-whatsapp/issues) with your Windows version, the app version, and what happened. Do not attach your private `data` folder or a QR code. |

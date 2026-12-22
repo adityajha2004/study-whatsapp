@@ -47,7 +47,7 @@ function parseCookies(header?: string): Record<string, string> {
 	for (const part of header.split(';')) {
 		const i = part.indexOf('=')
 		if (i < 0) continue
-		out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim())
+		out[part.slice(0, i).trim()] = part.slice(i + 1).trim()
 	}
 	return out
 }
@@ -105,7 +105,7 @@ export async function startServer(manager: AccountManager, opts: ServerOptions):
 		return false
 	}
 
-	const server = http.createServer(async (req, res) => {
+	const handle = async (req: http.IncomingMessage, res: http.ServerResponse) => {
 		const url = new URL(req.url ?? '/', 'http://127.0.0.1')
 		const method = req.method ?? 'GET'
 
@@ -271,6 +271,13 @@ export async function startServer(manager: AccountManager, opts: ServerOptions):
 
 		res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
 		res.end('Not found')
+	}
+	// A malformed request must never become an unhandled rejection: that would stop the whole app.
+	const server = http.createServer((req, res) => {
+		handle(req, res).catch(() => {
+			if (!res.headersSent) res.writeHead(400)
+			res.end()
+		})
 	})
 
 	await new Promise<void>((resolve, reject) => {
@@ -320,6 +327,8 @@ async function dispatch(m: AccountManager, action: string, args: any[]): Promise
 			return m.contactViews(m.get(args[0]))
 		case 'groups':
 			return m.groupViews(m.get(args[0]))
+		case 'hidden':
+			return m.hiddenViews(m.get(args[0]))
 		case 'syncContacts':
 			return m.get(args[0]).syncContacts()
 		case 'syncGroups':
