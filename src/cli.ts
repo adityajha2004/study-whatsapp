@@ -3,7 +3,7 @@ import path from 'node:path'
 import readline from 'node:readline'
 import qrcode from 'qrcode-terminal'
 import { Account, type StoredMessage } from './account.js'
-import { acquireDataLock, DATA_DIR, defaultPolicy, loadPolicy, savePolicy, toJid, type AccountPolicy } from './policy.js'
+import { acquireDataLock, DATA_DIR, checkProfile, defaultPolicy, loadPolicy, savePolicy, toJid, type AccountPolicy } from './policy.js'
 
 try {
 	acquireDataLock('command-line client')
@@ -41,6 +41,7 @@ function policyFor(id: string): AccountPolicy {
 
 function addAccount(id: string) {
 	if (accounts.has(id)) return accounts.get(id)!
+	checkProfile(id, accounts.keys())
 	policyFor(id)
 	savePolicy(policy)
 	const acc = new Account(id, () => policyFor(id))
@@ -122,6 +123,7 @@ async function run(line: string) {
 			const existing = accounts.get(args[0])
 			if (existing && (existing.state === 'closed' || existing.state === 'logged-out')) await existing.connect() // retry linking
 			current = addAccount(args[0])
+			lastChatList = []
 			return
 		}
 		case 'use':
@@ -241,7 +243,9 @@ async function run(line: string) {
 			if (!args[0] || (!a && !policy.accounts[args[0]])) throw new Error(`No account "${args[0]}"`)
 			if (fs.existsSync(path.join(dir, 'auth', 'creds.json')))
 				throw new Error(`"${args[0]}" is linked. Use \`logout ${args[0]}\` first.`)
+			checkProfile(args[0], accounts.keys())
 			await a?.disconnect()
+			lastChatList = []
 			accounts.delete(args[0])
 			delete policy.accounts[args[0]]
 			savePolicy(policy)
@@ -253,6 +257,10 @@ async function run(line: string) {
 			const acc = need()
 			if (args[0] !== 'on' && args[0] !== 'off') throw new Error('Usage: study on|off')
 			acc.policy.studyMode = args[0] === 'on'
+			if (!acc.policy.studyMode) {
+				acc.release()
+				heldCount = [...accounts.values()].reduce((n, a) => n + [...a.held.values()].reduce((k, list) => k + list.length, 0), 0)
+			}
 			savePolicy(policy)
 			return console.log(`Study mode ${args[0]} for ${acc.id}: ${acc.policy.studyMode ? 'call and hold rules apply' : 'all calls ring, nothing held'}.`)
 		}

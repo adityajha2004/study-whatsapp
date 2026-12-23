@@ -137,7 +137,7 @@ export async function startServer(manager: AccountManager, opts: ServerOptions):
 			req.on('close', () => {
 				sseClients.delete(res)
 				// No UI left open: nobody is looking at a chat, so stop auto-reading new messages.
-				if (sseClients.size === 0) void manager.setFocus(false)
+				if (sseClients.size === 0) void manager.setFocus('')
 			})
 			return
 		}
@@ -334,13 +334,21 @@ async function dispatch(m: AccountManager, action: string, args: any[]): Promise
 		case 'syncGroups':
 			return m.get(args[0]).syncGroups(true)
 		case 'messages':
-			return m.getMessages(args[0], args[1])
+			return m.getMessages(args[0], args[1], args[2])
 		case 'setFocus':
-			return m.setFocus(!!args[0])
-		case 'openChat':
-			return m.openChat(args[0], args[1])
+			return m.setFocus(args[0], args[1], args[2])
+		case 'visibleMessages':
+			return m.visibleMessages(args[0], args[1], args[2])
 		case 'send':
-			return m.send(args[0], args[1], args[2], args[3])
+			return m.send(args[0], args[1], args[2], args[3], args[4] === true)
+		case 'editMessage':
+			return m.get(args[0]).editMessage(args[1], args[2], args[3])
+		case 'hideLocal':
+			return m.get(args[0]).hideLocal(args[1], args[2])
+		case 'groupReads':
+			return m.get(args[0]).groupReads(args[1], args[2])
+		case 'testAlert':
+			return m.testAlert()
 		case 'resolveChat':
 			return m.resolveChat(args[0], args[1])
 		case 'policy':

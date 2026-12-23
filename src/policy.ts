@@ -6,6 +6,15 @@ import { jidNormalizedUser } from 'baileys'
 export const DATA_DIR = path.resolve(process.env.STUDY_WA_DATA ?? 'data')
 const POLICY_FILE = path.join(DATA_DIR, 'policy.json')
 
+export function checkProfile(id: string, registered: Iterable<string>) {
+	if (!/^[\w-]{1,32}$/.test(id) || /^(con|prn|aux|nul|com\d|lpt\d)$/i.test(id) || id in Object.prototype)
+		throw new Error('Choose a different account name using letters, digits, - or _.')
+	const root = path.join(DATA_DIR, 'accounts')
+	const labels = [...registered, ...(fs.existsSync(root) ? fs.readdirSync(root) : [])]
+	if (labels.some(label => label !== id && label.toLowerCase() === id.toLowerCase()))
+		throw new Error('An account with this name already exists. Choose a distinct name.')
+}
+
 export type CallMode = 'everyone' | 'blocklist' | 'allowlist'
 
 export interface AccountPolicy {

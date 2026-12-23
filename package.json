@@ -1,6 +1,6 @@
 {
   "name": "study-whatsapp",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "WhatsApp X for Windows and browsers",
   "scripts": {
     "start": "tsx src/cli.ts",

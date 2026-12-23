@@ -1,3 +1,7 @@
+# Development history
+
+The stage notes below describe earlier designs. For the current architecture see [the build entry points](scripts/build.mjs), [Electron shell](src/app/main.ts), [shared UI](src/web/app.ts) and [local HTTP server](src/server/http.ts). The Windows installer is built with `npm run dist:win`. The client stores append-only chat logs and per-message temporary files.
+
 # Study-mode WhatsApp client: cross-check and staged plan
 
 Checked against the installed `baileys@7.2.3` source (`node_modules/baileys/lib`), 2026-12-15.

@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events'
 import QRCode from 'qrcode'
 import { isJidGroup } from 'baileys'
 import { Account, type CallAttempt, type StoredMessage } from '../account.js'
-import { DATA_DIR, defaultPolicy, loadPolicy, savePolicy, toJid, type AccountPolicy, type CallMode } from '../policy.js'
+import { DATA_DIR, checkProfile, defaultPolicy, loadPolicy, savePolicy, toJid, type AccountPolicy, type CallMode } from '../policy.js'
 import type {
 	AccountView,
 	CallView,
@@ -28,10 +28,9 @@ export interface ManagerHooks {
 export class AccountManager extends EventEmitter {
 	readonly policy = loadPolicy()
 	readonly accounts = new Map<string, Account>()
-	active: { acc: string; chat: string } | null = null
+	private active?: { view: string; acc: string; chat: string }
 	private readonly studySession = new Map<string, { since: number; blocked: number }>()
 	private readonly lastQr = new Map<string, string>()
-	private clientFocused = true
 
 	constructor(private hooks: ManagerHooks = {}) {
 		super()
@@ -68,10 +67,16 @@ export class AccountManager extends EventEmitter {
 			.filter(id => fs.statSync(path.join(accDir, id)).isDirectory())
 		ids.forEach((id, idx) => {
 			const linked = fs.existsSync(path.join(accDir, id, 'auth', 'creds.json'))
-			const acc = this.registerAccount(id, false)
+			let acc: Account
+			try {
+				acc = this.registerAccount(id, false)
+			} catch (e) {
+				console.warn('Skipped an account that could not be loaded', id, String(e))
+				return
+			}
 			if (linked && this.policyFor(id).keepOnline) {
 				setTimeout(() => {
-					acc.connect().catch(e => this.toast(id, `failed to start: ${e}`, 'warn'))
+					if (this.accounts.get(id) === acc && acc.state === 'closed') acc.connect().catch(e => this.toast(id, `failed to start: ${e}`, 'warn'))
 				}, idx * 1500)
 			}
 		})
@@ -79,6 +84,7 @@ export class AccountManager extends EventEmitter {
 
 	registerAccount(id: string, connect = true): Account {
 		if (this.accounts.has(id)) return this.accounts.get(id)!
+		checkProfile(id, this.accounts.keys())
 		this.policyFor(id)
 		savePolicy(this.policy)
 		const acc = new Account(id, () => this.policyFor(id))
@@ -113,12 +119,7 @@ export class AccountManager extends EventEmitter {
 		acc.on('chat-updated', (chat: string) => this.refresh(id, chat || undefined))
 
 		acc.on('message', (m: StoredMessage) => {
-			const focused = this.hooks.isFocused ? this.hooks.isFocused() : this.clientFocused
-			const looking = this.active?.acc === id && acc.canonicalJid(this.active.chat) === m.chat && focused
-			if (looking) {
-				void acc.markRead(m.chat)
-				return
-			}
+			if (this.active?.acc === id && acc.canonicalJid(this.active.chat) === m.chat && (this.hooks.isFocused?.() ?? true)) return
 			if (!acc.listed(acc.policy.notifyChats, m.chat) || !acc.visible(m)) return
 			const chatName = acc.displayName(m.chat)
 			const who = isJidGroup(m.chat) ? `${m.pushName ?? acc.displayName(m.sender)} @ ${chatName}` : chatName
@@ -176,7 +177,8 @@ export class AccountManager extends EventEmitter {
 	accountView(a: Account): AccountView {
 		let unread = 0
 		let hiddenCount = 0
-		for (const m of [...a.messages.values()].flat()) {
+		for (const list of a.messages.values()) for (const m of list) {
+			if (m.hiddenLocal) continue
 			if (a.visible(m)) unread += Number(!m.readLocally)
 			else if (!m.fromMe) hiddenCount++
 		}
@@ -223,6 +225,9 @@ export class AccountManager extends EventEmitter {
 			unread: msgs.filter(m => !m.readLocally).length,
 			held: held.length,
 			receipts: a.listed(a.policy.receiptAllowlist, jid),
+			callRings: !a.policy.studyMode || a.policy.calls.mode === 'everyone' || (a.policy.calls.mode === 'blocklist'
+				? !a.listed(a.policy.calls.blocklist, jid)
+				: a.listed(a.policy.calls.allowlist, jid) || (a.policy.calls.allowUnknown && !a.contacts.get(jid)?.name)),
 			callsAllowed: a.listed(a.policy.calls.allowlist, jid),
 			callsBlocked: a.listed(a.policy.calls.blocklist, jid),
 			hold: a.listed(a.policy.holdChats, jid),
@@ -248,7 +253,7 @@ export class AccountManager extends EventEmitter {
 			.filter(c => !a.isMe(c.jid))
 			.map(c => ({
 				jid: c.jid,
-				name: c.name || c.notify || (c.phone ? `+${c.phone}` : c.jid.split('@')[0]),
+				name: c.name || c.notify || a.displayName(c.jid),
 				phone: c.phone,
 				notify: c.name && c.notify && c.notify !== c.name ? c.notify : undefined,
 				saved: !!c.name,
@@ -276,7 +281,7 @@ export class AccountManager extends EventEmitter {
 	/** Messages the promotions filter keeps out of the chats, newest first. */
 	hiddenViews(a: Account): HiddenView[] {
 		return [...a.messages.values()].flat()
-			.filter(m => !m.fromMe && !a.visible(m))
+			.filter(m => !m.fromMe && !m.hiddenLocal && !a.visible(m))
 			.sort((x, y) => y.ts - x.ts)
 			.slice(0, 200)
 			.map(m => ({ name: a.displayName(m.chat), text: m.text, ts: m.ts }))
@@ -299,7 +304,11 @@ export class AccountManager extends EventEmitter {
 			ts: m.ts,
 			readLocally: m.readLocally,
 			status: m.status,
-			expiresAt: m.readLocally ? m.expiresAt : undefined,
+			expiresAt: m.readAt && m.readDelay ? Math.min(m.expiresAt ?? Infinity, m.readAt + m.readDelay) : m.expiresAt,
+			readDelay: m.readDelay,
+			edited: m.edited,
+			canEdit: m.fromMe && !m.isDeleted && !m.mediaRemoved && !m.isViewOnce && !m.media && !m.forwardBody && !m.unsupported && !m.unavailable,
+			canForward: !m.unsupported && !m.unavailable && !m.previewOnly && !m.mediaRemoved,
 			deleteOnRead: m.deleteOnRead,
 			previewOnly: m.previewOnly,
 			...(m.media
@@ -377,36 +386,40 @@ export class AccountManager extends EventEmitter {
 		const a = /^[\w-]{1,32}$/.test(id) ? this.accounts.get(id) : undefined
 		if (!a) throw new Error(`No account "${id}"`)
 		if (a.state === 'open') throw new Error(`"${id}" is still linked. Unlink it first.`)
+		checkProfile(id, this.accounts.keys())
 		await a.disconnect()
 		this.accounts.delete(id)
+		if (this.active?.acc === id) this.active = undefined
 		delete this.policy.accounts[id]
 		savePolicy(this.policy)
 		fs.rmSync(path.join(DATA_DIR, 'accounts', id), { recursive: true, force: true })
 		this.refresh(id)
 	}
 
-	getMessages(acc: string, chat: string): MessageView[] {
+	getMessages(acc: string, chat: string, limit = 400): MessageView[] {
 		const a = this.get(acc)
 		const canon = a.canonicalJid(chat)
-		return (a.messages.get(canon) ?? []).filter(m => a.visible(m)).slice(-400).map(m => this.messageView(a, m))
+		return (a.messages.get(canon) ?? []).filter(m => a.visible(m)).slice(Number.isSafeInteger(limit) && limit > 0 ? -limit : -400).map(m => this.messageView(a, m))
 	}
 
-	async setFocus(focused: boolean) {
-		this.clientFocused = !!focused
-		if (this.clientFocused && this.active) {
-			await this.accounts.get(this.active.acc)?.markRead(this.active.chat)
-		}
+	setFocus(view: string, acc?: string, chat?: string) {
+		if (acc && chat && this.accounts.has(acc)) this.active = { view, acc, chat }
+		else if (!view || this.active?.view === view) this.active = undefined
 	}
 
-	async openChat(acc: string, chat: string | null): Promise<{ receiptSent: boolean } | null> {
-		this.active = chat ? { acc, chat: this.get(acc).canonicalJid(chat) } : null
-		if (!chat) return null
-		const r = await this.get(acc).markRead(chat)
-		return { receiptSent: r.receiptSent }
+	async visibleMessages(acc: string, chat: string, ids: string[]) {
+		if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string')) throw new Error('Invalid message list.')
+		if (this.hooks.isFocused && !this.hooks.isFocused()) return
+		return this.get(acc).markRead(chat, new Set(ids))
 	}
 
-	async send(acc: string, chat: string, text: string, replyToId?: string) {
-		await this.get(acc).sendText(chat, text, replyToId)
+	testAlert() {
+		if (!this.hooks.onNotify) throw new Error('Use browser notifications here.')
+		this.hooks.onNotify('WhatsApp X', 'Your test alert arrived.')
+	}
+
+	async send(acc: string, chat: string, text: string, replyToId?: string, once = false) {
+		await this.get(acc).sendText(chat, text, replyToId, false, once)
 	}
 
 	async sendMedia(

@@ -32,6 +32,7 @@ export interface ChatView {
 	held: number
 	receipts: boolean
 	callsAllowed: boolean
+	callRings: boolean
 	callsBlocked: boolean
 	hold: boolean
 	notify: boolean
@@ -87,6 +88,10 @@ export interface MessageView {
 	readLocally: boolean
 	status?: 'sent' | 'delivered' | 'read' | 'played'
 	media?: MediaView
+	edited?: boolean
+	canForward: boolean
+	canEdit: boolean
+	readDelay?: number
 	isViewOnce?: boolean
 	deleteOnRead?: boolean
 	expiresAt?: number

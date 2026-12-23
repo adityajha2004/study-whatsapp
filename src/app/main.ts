@@ -16,10 +16,14 @@ if (!app.requestSingleInstanceLock()) {
 let win: BrowserWindow | undefined
 let running: RunningServer | undefined
 
+const notifications = new Set<Notification>()
 const manager = new AccountManager({
 	isFocused: () => !!win?.isFocused(),
 	onNotify: (title, body, onClick, urgent = false) => {
-		if (!Notification.isSupported()) return
+		if (!Notification.isSupported()) {
+			manager.emit('ui-event', { event: 'alert-error', payload: 'Desktop notifications are unavailable.' })
+			return
+		}
 		const n = new Notification({ title, body, silent: false, urgency: urgent ? 'critical' : 'normal' })
 		n.on('click', () => {
 			if (win) {
@@ -29,6 +33,14 @@ const manager = new AccountManager({
 			}
 			onClick?.()
 		})
+		notifications.add(n)
+		const release = () => notifications.delete(n)
+		n.once('close', release)
+		n.once('failed', (_event, reason) => {
+			release()
+			manager.emit('ui-event', { event: 'alert-error', payload: 'Windows could not show an alert. ' + reason })
+		})
+		setTimeout(release, 120000).unref()
 		n.show()
 	}
 })
@@ -60,12 +72,6 @@ function createWindow(authUrl: string) {
 			if (/^https?:\/\//.test(url)) void shell.openExternal(url)
 		}
 	})
-	win.on('focus', () => {
-		if (manager.active) {
-			void manager.accounts.get(manager.active.acc)?.markRead(manager.active.chat)
-		}
-	})
-
 	void win.loadURL(authUrl)
 }
 

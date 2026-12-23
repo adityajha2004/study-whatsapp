@@ -43,10 +43,13 @@ const api = {
 	hidden: (acc: string) => call<HiddenView[]>('hidden', acc),
 	syncContacts: (acc: string) => call<{ before: number; after: number }>('syncContacts', acc),
 	syncGroups: (acc: string) => call<{ before: number; after: number }>('syncGroups', acc),
-	messages: (acc: string, chat: string) => call<MessageView[]>('messages', acc, chat),
-	setFocus: (focused: boolean) => call<void>('setFocus', focused),
-	openChat: (acc: string, chat: string | null) => call<{ receiptSent: boolean } | null>('openChat', acc, chat),
-	send: (acc: string, chat: string, text: string, replyToId?: string) => call<void>('send', acc, chat, text, replyToId),
+	messages: (acc: string, chat: string, limit: number) => call<MessageView[]>('messages', acc, chat, limit),
+	setFocus: (view: string, acc?: string, chat?: string) => call<void>('setFocus', view, acc, chat),
+	visible: (acc: string, chat: string, ids: string[]) => call<void>('visibleMessages', acc, chat, ids),
+	send: (acc: string, chat: string, text: string, replyToId?: string, once = false) => call<void>('send', acc, chat, text, replyToId, once),
+	edit: (acc: string, chat: string, id: string, text: string) => call<void>('editMessage', acc, chat, id, text),
+	hide: (acc: string, chat: string, id: string) => call<void>('hideLocal', acc, chat, id),
+	groupReads: (acc: string, chat: string, id: string) => call<{ read: string[]; waiting: string[] }>('groupReads', acc, chat, id),
 	sendMedia: async (acc: string, chat: string, file: File, caption?: string, replyToId?: string, mode: 'normal' | 'once' | 'read' = 'normal') => {
 		// Metadata goes in the body (JSON, then the file bytes), never in headers: a long caption would
 		// overflow the server's header size limit.
@@ -128,7 +131,9 @@ let syncing = false
 let panel: null | 'calls' | 'receipts' | 'held' | 'hidden' | 'settings' = null
 let qrFor: string | null = null
 let callModeCache: CallMode = 'blocklist'
-const drafts = new Map<string, string>()
+let sidebarVersion = 0
+let pageSize = 400
+const drafts = new Map<string, { text: string; mode: typeof sendMode; file: File | null }>()
 let replyTarget: { id: string; senderName: string; text: string } | null = null
 const sending = new Set<string>()
 let pendingFile: File | null = null
@@ -297,12 +302,26 @@ function renderRail() {
 	)
 }
 
+function clearSelection() {
+	saveDraft()
+	openChat = null
+	sidebarVersion++
+	chatRenderVersion++
+	contacts = []
+	groups = []
+	chats = []
+	$('sidebar-list').replaceChildren()
+	$('chat-active').hidden = true
+	$('panel').replaceChildren()
+	$('modal-root').replaceChildren()
+	reportFocus()
+}
+
 async function selectAccount(id: string) {
 	if (current !== id) {
+		clearSelection()
 		current = id
 		localStorage.setItem('account', id)
-		openChat = null
-		await api.openChat(id, null)
 	}
 	await renderAll()
 }
@@ -318,6 +337,7 @@ const stateText: Record<AccountView['state'], string> = {
 // ---------- rendering: sidebar (search input is persistent, never loses focus) ----------
 
 async function loadSidebarData(chatsOnly = false) {
+	const version = ++sidebarVersion
 	const a = cur()
 	if (!a) {
 		chats = []
@@ -326,10 +346,12 @@ async function loadSidebarData(chatsOnly = false) {
 		return
 	}
 	if (chatsOnly) {
-		chats = await api.chats(a.id)
+		const result = await api.chats(a.id)
+		if (current === a.id && version === sidebarVersion) chats = result
 		return
 	}
 	const [c, ct, g, p] = await Promise.all([api.chats(a.id), api.contacts(a.id), api.groups(a.id), api.policy(a.id)])
+	if (current !== a.id || version !== sidebarVersion) return
 	chats = c
 	contacts = ct
 	groups = g
@@ -562,26 +584,35 @@ async function doSyncGroups(acc: string) {
 
 // ---------- rendering: chat (compose input is persistent!) ----------
 
+function saveDraft() {
+	const key = draftKey()
+	if (!key) return
+	const text = $<HTMLTextAreaElement>('compose-input').value
+	if (text || pendingFile || sendMode !== 'normal') drafts.set(key, { text, mode: sendMode, file: pendingFile })
+	else drafts.delete(key)
+}
+
 async function selectChat(jid: string) {
 	if (!current) return
 	const input = $<HTMLTextAreaElement>('compose-input')
-	if (draftKey()) drafts.set(draftKey(), input.value)
-
+	saveDraft()
 	openChat = jid
-	setSendMode('normal')
+	pageSize = 400
+	$('chat-active').hidden = true
+	input.disabled = true
 	clearReply()
 	clearAttachment()
-	// Swap the draft before waiting on the network, or Enter would send the old chat's text to this one.
-	input.value = drafts.get(draftKey()) ?? ''
+	const draft = drafts.get(draftKey())
+	input.value = draft?.text ?? ''
+	if (draft?.file) setAttachment(draft.file)
+	setSendMode(draft?.mode ?? 'normal')
 	autoGrowTextarea(input)
-	const r = await guard(api.openChat(current, jid))
-
+	reportFocus()
 	await loadSidebarData()
 	renderSidebarHeader()
 	renderSidebarList()
 	await renderChat(true)
 	autoGrowTextarea(input)
-	if (r?.receiptSent) toast('Read receipt sent (contact is on your blue-tick allowlist).')
 }
 
 async function renderChat(forceScrollBottom = false) {
@@ -608,10 +639,11 @@ async function renderChat(forceScrollBottom = false) {
 	}
 
 	emptyEl.hidden = true
-	activeEl.hidden = false
-
-	const [c, msgs] = await Promise.all([api.chat(a.id, chat), api.messages(a.id, chat)])
+	const [c, msgs] = await Promise.all([api.chat(a.id, chat), api.messages(a.id, chat, pageSize + 1)])
 	if (version !== chatRenderVersion || current !== a.id || openChat !== chat) return
+	activeEl.hidden = false
+	const more = msgs.length > pageSize
+	if (more) msgs.shift()
 	// WhatsApp linked this chat to a phone number, which changed its ID. Follow it, or updates stop matching.
 	// While a message is sending, wait: the submit handler still needs the old ID and renders again after.
 	if (c.jid !== chat && !sending.has(draftKey())) {
@@ -640,10 +672,11 @@ async function renderChat(forceScrollBottom = false) {
 			? `+${c.phone}`
 			: ''
 
-	const callToggle = isGroup
-		? null
+	const callToggle = isGroup ? null
+		: !a.studyMode || callModeCache === 'everyone' ? h('span', { class: 'toggle', title: 'All calls can ring in this mode' }, 'Calls on')
 		: callModeCache === 'blocklist'
 			? toggle('call-block', !!c.callsBlocked, 'Calls blocked', 'Calls on', 'red')
+			: c.callRings && !c.callsAllowed ? h('span', { class: 'toggle', title: 'Allowed by the unknown numbers setting' }, 'Calls on')
 			: toggle('call-allow', !!c.callsAllowed, 'Calls on', 'Calls muted')
 
 	$('chat-header').replaceChildren(
@@ -655,7 +688,7 @@ async function renderChat(forceScrollBottom = false) {
 			toggle('notify', c.notify, 'Alerts on', 'Alerts off'),
 			h('button', { class: 'toggle' + (c.minutes ? ' on' : ''), title: 'Disappearing messages', onclick: () => timerDialog(a.id, c) },
 				c.minutes ? c.minutes + ' min' : 'Timer off'),
-			toggle('receipt', !!c.receipts, 'Ticks on', 'Ticks off'),
+			toggle('receipt', !!c.receipts, 'Share reads on', 'Share reads off'),
 			callToggle,
 			toggle('hold', !!c.hold, 'Held', 'Hold', 'amber')
 		)
@@ -678,8 +711,17 @@ async function renderChat(forceScrollBottom = false) {
 	if (lightbox && !msgs.some(m => m.media?.url === lightbox.getAttribute('src'))) $('modal-root').replaceChildren()
 	const listEl = $('chat-messages')
 	const nearBottom = forceScrollBottom || listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 90
+	listEl.querySelector('.load-older')?.remove()
 	patchMessages(listEl, `${a.id}|${openChat}`, msgs, isGroup)
+	if (more) listEl.prepend(h('button', { class: 'btn ghost load-older', onclick: async () => {
+		const anchor = listEl.querySelector<HTMLElement>('.msg-wrap')
+		pageSize += 400
+		await renderChat()
+		anchor?.scrollIntoView({ block: 'start' })
+	} }, 'Load older messages'))
 	if (nearBottom) listEl.scrollTop = listEl.scrollHeight
+	reportFocus()
+	checkVisible()
 
 	// Update compose metadata without touching textarea value or focus!
 	$('compose-as').replaceChildren('Sending as ', h('b', {}, `${a.id}${a.me ? ` (+${a.me})` : ''}`))
@@ -738,7 +780,7 @@ function messageSig(m: MessageView): string {
 		m.text,
 		m.ts,
 		m.status ?? '',
-		!!m.isDeleted,
+		!!m.isDeleted, m.edited, m.readLocally, m.canForward,
 		!!m.isViewOnce, m.mediaRemoved, m.expiresAt, m.deleteOnRead, m.previewOnly,
 		m.media ?? null,
 		m.quoted ?? null,
@@ -753,11 +795,12 @@ function buildMessageNode(m: MessageView, isGroup: boolean): HTMLElement {
 		m.media && ['📷 Photo', '🎥 Video', '🎤 Voice message', '🎵 Audio', '✨ Sticker'].includes(m.text)
 
 	const flags: Node[] = []
+	if (m.edited) flags.push(h('span', { class: 'flag-badge' }, 'Edited'))
 	if (m.isViewOnce) flags.push(h('span', { class: 'flag-badge view-once' }, 'View once'))
 	if (m.isDeleted) flags.push(h('span', { class: 'flag-badge deleted' }, 'Deleted'))
 	if (m.mediaRemoved) flags.push(h('span', { class: 'flag-badge' }, 'Media unavailable'))
 	if (m.previewOnly) flags.push(h('span', { class: 'flag-badge' }, 'Preview only'))
-	if (m.deleteOnRead) flags.push(h('span', { class: 'flag-badge' }, 'Delete on read receipt'))
+	if (m.deleteOnRead) flags.push(h('span', { class: 'flag-badge' }, m.readDelay ? 'Delete 5s after read receipt' : 'Delete on read receipt'))
 	if (m.expiresAt) flags.push(h('span', { class: 'flag-badge', title: new Date(m.expiresAt).toLocaleString() },
 		'Expires ' + new Date(m.expiresAt).toLocaleTimeString()))
 
@@ -773,7 +816,7 @@ function buildMessageNode(m: MessageView, isGroup: boolean): HTMLElement {
 
 	return h(
 		'div',
-		{ class: `msg-wrap${m.fromMe ? ' me' : ''}`, 'data-msg-id': m.id, 'data-sig': messageSig(m) },
+		{ class: `msg-wrap${m.fromMe ? ' me' : ''}`, 'data-msg-id': m.id, 'data-unread': !m.readLocally && !m.fromMe ? '1' : undefined, 'data-sig': messageSig(m) },
 		h(
 			'div',
 			{ class: bubbleClasses },
@@ -794,7 +837,7 @@ function buildMessageNode(m: MessageView, isGroup: boolean): HTMLElement {
 				'div',
 				{ class: 'meta' },
 				new Date(m.ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-				ticks ? h('span', { class: `ticks${m.status === 'read' || m.status === 'played' ? ' read' : ''}` }, ticks) : null
+				ticks ? h('span', { title: m.status ?? 'sent', 'aria-label': m.status, class: `ticks${m.status === 'read' || m.status === 'played' ? ' read' : ''}` }, ticks) : null
 			)
 		),
 		m.reactions?.length
@@ -891,7 +934,7 @@ function patchMessages(listEl: HTMLElement, chatKey: string, msgs: MessageView[]
 			const meta = prev.querySelector('.meta')
 			if (meta) {
 				const ticks = m.fromMe ? (m.status === 'read' || m.status === 'played' ? '✓✓' : m.status === 'delivered' ? '✓✓' : '✓') : ''
-				const tickEl = ticks ? h('span', { class: `ticks${m.status === 'read' || m.status === 'played' ? ' read' : ''}` }, ticks) : null
+				const tickEl = ticks ? h('span', { title: m.status ?? 'sent', 'aria-label': m.status, class: `ticks${m.status === 'read' || m.status === 'played' ? ' read' : ''}` }, ticks) : null
 				meta.replaceChildren(...[new Date(m.ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), tickEl].filter(Boolean) as (Node | string)[])
 			}
 			const oldReactions = prev.querySelector('.reactions')
@@ -958,6 +1001,7 @@ function showPanel(p: typeof panel) {
 }
 
 async function renderPanel() {
+	const requested = panel
 	const el = $('panel')
 	const a = cur()
 	if (!panel || !a) {
@@ -1010,6 +1054,7 @@ async function renderPanel() {
 		]
 	} else {
 		const p = await api.policy(a.id)
+		if (a.id !== current || requested !== panel) return
 		callModeCache = p.callMode
 		const people = (title: string, list: { jid: string; name: string }[], kind: PolicyList) => [
 			h('div', { class: 'section' }, title),
@@ -1051,6 +1096,9 @@ async function renderPanel() {
 					)
 				: null,
 			h('div', { class: 'section' }, 'Messages'),
+			h('p', { class: 'sub' }, 'Share reads controls what this device sends. One tick means sent, two mean delivered, and blue means a read receipt arrived. Other devices and privacy settings can affect receipts.'),
+			h('button', { class: 'btn ghost', onclick: testAlert }, 'Test notification'),
+			h('p', { class: 'sub' }, 'Keep the app open or minimized. Turn on Alerts in each chat. Check Windows notifications and Do not disturb if the test is silent.'),
 			h(
 				'div',
 				{ class: 'setting' },
@@ -1079,6 +1127,7 @@ async function renderPanel() {
 		].filter(Boolean) as Node[]
 	}
 
+	if (a.id !== current || requested !== panel) return
 	el.replaceChildren(
 		h('div', { class: 'panel-head' }, h('h3', {}, titles[panel]), h('button', { class: 'x', onclick: () => showPanel(null) }, '×')),
 		h('div', { class: 'panel-body' }, body)
@@ -1094,6 +1143,14 @@ async function renderAll() {
 	renderSidebarList()
 	await renderChat()
 	await renderPanel()
+}
+
+async function testAlert() {
+	if (navigator.userAgent.includes('Electron/')) {
+		await guard(call('testAlert'))
+	} else if ('Notification' in window && await Notification.requestPermission() === 'granted') {
+		new Notification('WhatsApp X', { body: 'Your test alert arrived.' })
+	} else toast('Allow notifications for this site in your browser.', 'warn')
 }
 
 async function setListed(list: PolicyList, on: boolean, jid = openChat) {
@@ -1140,6 +1197,7 @@ function addAccountDialog() {
 			const ok = await guard(api.addAccount(id).then(() => true))
 			if (!ok) return
 			close()
+			clearSelection()
 			qrFor = id
 			current = id
 			localStorage.setItem('account', id)
@@ -1232,9 +1290,10 @@ function forget(id: string) {
 					class: 'btn danger',
 					onclick: async () => {
 						close()
-						await guard(api.forget(id))
+						if (!await guard(api.forget(id).then(() => true))) return
+						clearSelection()
+						for (const key of drafts.keys()) if (key.startsWith(id + '|')) drafts.delete(key)
 						if (current === id) current = null
-						openChat = null
 						panel = null
 						await renderAll()
 					}
@@ -1259,7 +1318,7 @@ function timerDialog(acc: string, c: ChatView) {
 		}
 		return [h('form', { onsubmit: (e: Event) => { e.preventDefault(); void save(input.valueAsNumber) } },
 			h('h3', {}, 'Disappearing messages'),
-			h('p', {}, 'New messages disappear here after this many minutes. Enter 0.5 for 30 seconds. Messages you receive start counting when you read them. Earlier timers keep running.'),
+			h('p', {}, 'New messages disappear here after this many minutes. Enter 0.5 for 30 seconds. Time starts when sent, including unread and held messages. Earlier timers keep running.'),
 			input,
 			h('p', {}, 'For messages sent here, the app also asks WhatsApp to delete them when the time is up, or once it reconnects. Others may keep copies.'),
 			h('div', { class: 'actions' },
@@ -1275,12 +1334,48 @@ function messageActions(m: MessageView) {
 		h('h3', {}, 'Message'),
 		h('div', { class: 'action-list' },
 			h('button', { onclick: () => { close(); setReply(m) } }, 'Reply'),
-			!m.mediaRemoved && !m.previewOnly ? h('button', { onclick: () => forwardDialog(acc, chat, m) }, 'Forward') : null,
+			m.canForward ? h('button', { onclick: () => forwardDialog(acc, chat, m) }, 'Forward') : null,
+			m.canEdit ? h('button', { onclick: () => editDialog(acc, chat, m) }, Date.now() - m.ts * 1000 >= 900000 ? 'Send correction' : 'Edit') : null,
+			m.fromMe && chat.endsWith('@g.us') ? h('button', { onclick: () => groupInfo(acc, chat, m.id) }, 'Message info') : null,
+			h('button', { onclick: async () => {
+				close()
+				await guard(api.hide(acc, chat, m.id))
+			} }, 'Hide on this device'),
 			m.fromMe && !m.isDeleted ? h('button', { class: 'danger', onclick: async () => {
 				close()
-				if (await guard(api.deleteMessage(acc, chat, m.id).then(() => true))) toast('Deletion requested from WhatsApp.')
+				if (await guard(api.deleteMessage(acc, chat, m.id).then(() => true))) toast('Deletion requested. WhatsApp may decline older messages.')
 			} }, 'Delete') : null,
 			h('button', { onclick: close }, 'Cancel'))
+	])
+}
+
+function editDialog(acc: string, chat: string, m: MessageView) {
+	const old = Date.now() - m.ts * 1000 >= 900000
+	modal(close => {
+		const input = h('textarea', { rows: 5, value: m.text, 'aria-label': 'Message text' })
+		const submit = h('button', { class: 'btn', onclick: async () => {
+			if (!input.value.trim() || input.value === m.text || current !== acc || openChat !== chat) return
+			submit.disabled = true
+			const request = old ? api.send(acc, chat, input.value, m.id) : api.edit(acc, chat, m.id, input.value)
+			if (await guard(request.then(() => true))) close()
+			submit.disabled = false
+		} }, old ? 'Send correction' : 'Save edit')
+		return [h('h3', {}, old ? 'Send a correction' : 'Edit message'),
+			h('p', {}, old ? 'The edit window closed. This sends a new reply and keeps the original.' : 'WhatsApp marks edits for everyone.'),
+			input, h('div', { class: 'actions' }, h('button', { class: 'btn ghost', onclick: close }, 'Cancel'), submit)]
+	})
+}
+
+async function groupInfo(acc: string, chat: string, id: string) {
+	const data = await guard(api.groupReads(acc, chat, id))
+	if (!data || current !== acc || openChat !== chat) return
+	modal(close => [
+		h('h3', {}, 'Message info'),
+		h('p', {}, 'Current members. A missing receipt does not prove the message is unread.'),
+		...([['Read', data.read], ['No read receipt', data.waiting]] as const).map(([label, list]) => {
+			return h('div', {}, h('h4', {}, `${label} · ${list.length}`), ...list.map(name => h('div', { class: 'line' }, name)))
+		}),
+		h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: close }, 'Close'))
 	])
 }
 
@@ -1325,50 +1420,16 @@ function setSendMode(mode: typeof sendMode) {
 function chooseMode() {
 	modal(close => {
 		const option = (mode: typeof sendMode, label: string) => h('button', { onclick: () => { setSendMode(mode); close() } }, label)
-		const native = !pendingFile || /^(image\/(jpeg|png|webp)|video\/.+|audio\/ogg)$/i.test(pendingFile.type)
+		const native = !pendingFile ? !openChat?.endsWith('@g.us') : /^(image\/(jpeg|png|webp)|video\/.+|audio\/ogg)$/i.test(pendingFile.type)
 		return [h('h3', {}, 'Send this message'),
 			h('div', { class: 'action-list' },
 				option('normal', 'Normal'),
-				native ? option('once', pendingFile ? 'View once' : 'View once as an image') : null,
+				native ? option('once', pendingFile ? 'View once' : 'View once text · 5s after read') : null,
 				pendingFile && !openChat?.endsWith('@g.us') ? option('read', 'Delete after read receipt') : null,
 				h('button', { onclick: close }, 'Cancel')),
-			h('p', {}, 'View once supports photos, videos and Ogg voice notes. Text is sent as a picture.'),
+			h('p', {}, 'Photos, videos and Ogg voice notes use View Once. In direct chats, text is sent normally and deletion is requested 5 seconds after a read receipt. Without a receipt it can remain.'),
 			h('p', {}, 'Other files in direct chats can be sent normally and deleted on a read receipt. This can fail and does not prevent saving.')]
 	})
-}
-
-// WhatsApp has no native view-once text. Render locally and never send a plaintext caption.
-async function textPhoto(text: string): Promise<File> {
-	const canvas = document.createElement('canvas')
-	canvas.width = 1080
-	const ctx = canvas.getContext('2d')!
-	const font = '42px "Segoe UI", sans-serif'
-	ctx.font = font
-	const lines: string[] = []
-	const segmenter = new Intl.Segmenter()
-	for (const paragraph of text.split('\n')) {
-		if (lines.length >= 80) throw new Error('Text too long for one image.')
-		let line = ''
-		for (const { segment } of segmenter.segment(paragraph)) {
-			if (ctx.measureText(line + segment).width > 950) {
-				lines.push(line)
-				line = ''
-			}
-			line += segment
-			if (lines.length > 80) throw new Error('Text too long for one image.')
-		}
-		lines.push(line)
-	}
-	if (lines.length > 80) throw new Error('Text too long for one image.')
-	canvas.height = Math.max(440, 128 + lines.length * 60)
-	ctx.fillStyle = '#0a1612'
-	ctx.fillRect(0, 0, canvas.width, canvas.height)
-	ctx.fillStyle = '#ffffff'
-	ctx.font = font
-	lines.forEach((line, i) => ctx.fillText(line, 64, (canvas.height - lines.length * 60) / 2 + 46 + i * 60))
-	const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/png'))
-	if (!blob) throw new Error('Could not prepare the View Once image.')
-	return new File([blob], 'message.png', { type: 'image/png' })
 }
 
 function setReply(m: MessageView) {
@@ -1524,7 +1585,7 @@ function initStaticControls() {
 	})
 
 	composeInput.addEventListener('input', () => {
-		if (draftKey()) drafts.set(draftKey(), composeInput.value)
+		saveDraft()
 		autoGrowTextarea(composeInput)
 	})
 	composeInput.addEventListener('keydown', e => {
@@ -1597,10 +1658,8 @@ function initStaticControls() {
 			const result = await guard(api.sendMedia(a.id, openChat, pendingFile, text.trim() || undefined, replyId, mode))
 			ok = !!result
 			captionFailed = result?.captionSent === false
-		} else if (mode === 'once') {
-			ok = !!await guard(textPhoto(text).then(file => api.sendMedia(sentAcc, sentChat, file, undefined, replyId, mode)))
 		} else {
-			ok = await guard(api.send(a.id, openChat, text, replyId).then(() => true))
+			ok = await guard(api.send(a.id, openChat, text, replyId, mode === 'once').then(() => true))
 		}
 		sending.delete(sentKey)
 		if (draftKey() === sentKey) {
@@ -1610,7 +1669,7 @@ function initStaticControls() {
 		}
 		if (ok) {
 			if (captionFailed) {
-				drafts.set(sentKey, text)
+				drafts.set(sentKey, { text, mode: 'normal', file: null })
 				toast('Audio sent, but its caption failed. Send the text separately.', 'warn')
 			} else {
 				drafts.delete(sentKey)
@@ -1643,7 +1702,7 @@ function connectEvents() {
 	// The server drops focus when the last event stream closes; re-report it after every (re)connect.
 	let connected = false
 	es.addEventListener('open', () => {
-		reportFocus()
+		reportFocus(true)
 		if (connected) void renderAll()
 		connected = true
 	})
@@ -1680,10 +1739,11 @@ function connectEvents() {
 		const { acc, text, level } = JSON.parse((ev as MessageEvent).data) as { acc: string; text: string; level: 'info' | 'warn' }
 		toast(`${acc}: ${text}`, level)
 	})
+	es.addEventListener('alert-error', ev => toast(JSON.parse((ev as MessageEvent).data), 'warn'))
 	es.addEventListener('notification', ev => {
 		if (!('Notification' in window) || Notification.permission !== 'granted') return
 		const { acc, chat, title, body } = JSON.parse((ev as MessageEvent).data)
-		const n = new Notification(title, { body })
+		const n = new Notification(title, { body, tag: acc + '|' + chat })
 		n.onclick = async () => {
 			window.focus()
 			if (current !== acc) await selectAccount(acc)
@@ -1701,11 +1761,47 @@ function connectEvents() {
 	})
 }
 
+const viewId = crypto.randomUUID()
+const messageList = $('chat-messages')
+const focused = () => document.visibilityState === 'visible' && document.hasFocus() && !$('chat-active').hidden
+let lastFocus = ''
+function reportFocus(force = false) {
+	const looking = focused() && !$('modal-root').childElementCount && current && openChat && messageList.scrollHeight - messageList.scrollTop - messageList.clientHeight < 90
+	const key = looking ? draftKey() : ''
+	if (!force && key === lastFocus) return
+	lastFocus = key
+	void api.setFocus(viewId, looking ? current! : undefined, looking ? openChat! : undefined).catch(() => { lastFocus = '' })
+}
+
+let frame = 0
+function checkVisible() {
+	if (frame) return
+	frame = requestAnimationFrame(() => {
+		frame = 0
+		reportFocus()
+		if (!current || !openChat || !focused() || lastRenderedChatKey !== draftKey() || $('modal-root').childElementCount) return
+		const box = messageList.getBoundingClientRect()
+		const visible = [...messageList.querySelectorAll<HTMLElement>('[data-unread]')].filter(el => {
+			const rect = el.getBoundingClientRect()
+			return rect.bottom > box.top && rect.top < box.bottom
+		})
+		if (!visible.length) return
+		for (const el of visible) delete el.dataset.unread
+		void api.visible(current, openChat, visible.map(el => el.dataset.msgId!)).catch(e => {
+			for (const el of visible) el.dataset.unread = '1'
+			toast(e.message, 'warn')
+		})
+	})
+}
+
 initStaticControls()
 connectEvents()
-const reportFocus = () => void api.setFocus(document.visibilityState === 'visible' && document.hasFocus()).catch(() => {})
-window.addEventListener('focus', reportFocus)
-window.addEventListener('blur', reportFocus)
-document.addEventListener('visibilitychange', reportFocus)
-reportFocus()
+messageList.addEventListener('scroll', checkVisible, { passive: true })
+window.addEventListener('resize', checkVisible)
+window.addEventListener('focus', checkVisible)
+window.addEventListener('blur', () => reportFocus())
+window.addEventListener('pagehide', () => void api.setFocus(viewId).catch(() => {}))
+document.addEventListener('visibilitychange', checkVisible)
+new MutationObserver(checkVisible).observe($('modal-root'), { childList: true })
+reportFocus(true)
 void renderAll()

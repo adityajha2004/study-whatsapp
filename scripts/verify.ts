@@ -516,7 +516,7 @@ await test('Storage hardening: media LRU quota, baileys.log rotation, and getMes
 	assert.equal(fs.existsSync(fMid), true)
 	assert.equal(fs.existsSync(fNew), true)
 
-	// Deleted and one-time media are never evicted; evicted media is marked on its message.
+	// Received one-time media are evicted last; evicted media is marked on its message.
 	const fKept = path.join(acc.mediaDir, 'kept.jpg')
 	const fGone = path.join(acc.mediaDir, 'gone.jpg')
 	fs.writeFileSync(fKept, Buffer.alloc(100, 4))
@@ -600,10 +600,10 @@ await test('Alerts are per account and opt-in. Filtering hides ads, keeps OTPs a
 	await manager.setListed('alerts', 'notify', other, true)
 	await (acc as any).onMessage({ ...incoming('ad', 'Shop now', now, other), pushName: 'Lenskart' }, true)
 	assert.deepEqual(alerts, ['one alert'])
-	assert.equal(manager.getMessages('alerts', other).length, 0)
-	assert.equal((await manager.chatViews(acc)).some(c => c.jid === other), false)
+	assert.deepEqual(manager.getMessages('alerts', other).map(m => m.id), ['elsewhere'])
+	assert.deepEqual(manager.hiddenViews(acc).map(m => m.text), ['Shop now'])
 	await (acc as any).onMessage({ ...incoming('otp', 'Your OTP is 1234', now, other), pushName: 'Lenskart' }, true)
-	assert.equal(manager.getMessages('alerts', other).length, 1)
+	assert.equal(manager.getMessages('alerts', other).length, 2)
 	assert.equal(alerts.length, 2)
 	manager.setPromotions('alerts', false)
 	assert.equal(manager.getMessages('alerts', other).length, 3)
@@ -709,11 +709,8 @@ await test('Timers survive disable and restart, expire sent and read content and
 		await (restored as any).pendingRevokes
 		assert.equal(requests.length, 1)
 		assert.equal(requests[0].content.delete.id, id)
-		// Never seen, so the held message is still there. Its 30 seconds start once it is read.
-		assert.equal(restored.held.get(chat)?.length, 1)
-		restored.release()
-		await restored.markRead(chat)
-		assert.equal(restored.messages.get(chat)?.find(m => m.id === 'held')?.expiresAt, base + 63000)
+		assert.equal(restored.held.get(chat)?.length ?? 0, 0)
+		assert.equal(restored.release(), 0)
 		Date.now = () => base + 64000
 		;(restored as any).scheduleExpiry()
 		assert.deepEqual(restored.messages.get(chat)?.map(m => m.text), ['keep'])
@@ -762,7 +759,10 @@ await test('A deletion due while offline survives restarts and is sent once afte
 		;(back as any).scheduleExpiry()
 		await (back as any).pendingRevokes
 		back.sock!.sendMessage = send
-		;(back as any).scheduleExpiry()
+			;(back as any).scheduleExpiry()
+		await (back as any).pendingRevokes
+		assert.equal(requests.length, 0)
+		;(back as any).attempted.clear() // next connection
 		;(back as any).scheduleExpiry()
 		await (back as any).pendingRevokes
 		assert.deepEqual(requests.map(r => r.content.delete.id), [id])
@@ -773,16 +773,13 @@ await test('A deletion due while offline survives restarts and is sent once afte
 	}
 })
 
-await test('Timed messages that arrive late wait to be read, unless they were already read elsewhere', async () => {
+await test('Late timed messages respect the original deadline, including unread messages', async () => {
 	const policy = defaultPolicy()
 	policy.timers[chat] = [{ since: 0, minutes: 1 }]
 	const acc = new Account('late-timer', () => policy)
 	await (acc as any).onMessage(incoming('late', 'sent an hour ago', now - 3600), true)
 	await (acc as any).onMessage(incoming('seen', 'read on phone', now - 3600), false, true, false)
-	assert.deepEqual(acc.messages.get(chat)?.map(m => m.id), ['late'])
-	await acc.markRead(chat)
-	const left = acc.messages.get(chat)![0].expiresAt! - Date.now()
-	assert.ok(left > 58_000 && left <= 60_000, String(left))
+	assert.equal(acc.messages.get(chat)?.length ?? 0, 0)
 	await acc.disconnect()
 })
 
@@ -805,7 +802,7 @@ await test('A chat opened by its private ID counts as open after it is linked to
 	const acc = manager.registerAccount('mapping', false)
 	const lid = '445566@lid'
 	await (acc as any).onMessage(incoming('before', 'hi', now, lid), true)
-	await manager.openChat('mapping', lid)
+	manager.setFocus('tab', 'mapping', lid)
 	let refreshed = false
 	acc.on('contacts-updated', () => (refreshed = true))
 	acc.upsertContacts([{ id: lid, lid, phoneNumber: chat }])
@@ -813,6 +810,8 @@ await test('A chat opened by its private ID counts as open after it is linked to
 	await manager.setListed('mapping', 'notify', chat, true)
 	await (acc as any).onMessage(incoming('after', 'reply'), true)
 	assert.equal((await manager.chatView(acc, lid)).jid, chat)
+	assert.equal((await manager.chatView(acc, lid)).unread, 2)
+	await manager.visibleMessages('mapping', lid, ['before', 'after'])
 	assert.equal((await manager.chatView(acc, lid)).unread, 0)
 	assert.deepEqual(alerts, [])
 	await manager.shutdown()
@@ -886,6 +885,194 @@ await test('Old queued calls are logged without ringing. Live and just-missed on
 	assert.deepEqual(rang, ['recent', 'live-clock-skew'])
 	assert.equal(acc.log.read('calls').length, 3)
 	await acc.disconnect()
+})
+
+await test('Masked names yield to real profile names and remain isolated across accounts and restarts', async () => {
+	const m = new AccountManager()
+	const a = m.registerAccount('Names', false)
+	const b = m.registerAccount('NamesB', false)
+	assert.throws(() => m.registerAccount('names', false), /already exists/)
+	assert.throws(() => m.registerAccount('constructor', false))
+	;(a as any).bindOwner(chat)
+	assert.throws(() => (a as any).bindOwner(other), /another number/)
+	a.upsertContacts([{ id: chat, name: '+91•••••••00', notify: 'Example One' }])
+	b.upsertContacts([{ id: chat, name: 'Saved One', notify: 'Example One' }])
+	assert.equal(m.contactViews(a)[0].name, 'Example One')
+	assert.equal(m.contactViews(a)[0].saved, false)
+	assert.equal(b.displayName(chat), 'Saved One')
+	await (b as any).importHistory({ contacts: [], chats: [{id: chat, name: 'Nickname'}], messages: [] }, now)
+	assert.equal(b.displayName(chat), 'Saved One')
+	b.upsertContacts([{ id: chat, name: '' }])
+	assert.equal(b.displayName(chat), 'Example One')
+	fakeConnection(a)
+	;(a.sock as any).groupFetchAllParticipating = async () => ({ one: { id: '123@g.us', subject: 'Old' } })
+	await a.syncGroups(true)
+	;(a.sock as any).groupFetchAllParticipating = async () => ({})
+	assert.equal((await a.syncGroups(true)).after, 0)
+	await m.shutdown()
+	const file = path.join(tmpDir, 'accounts', 'Names', 'contacts.json')
+	fs.writeFileSync(file, JSON.stringify([{ jid: chat, name: '+91······00', notify: 'Existing name' }]))
+	const restored = new Account('Names', defaultPolicy)
+	assert.equal(restored.displayName(chat), 'Existing name')
+	await restored.disconnect()
+})
+
+await test('401 unread messages stay accessible. Only explicit visible IDs clear, and tab blur is scoped', async () => {
+	const alerts: string[] = []
+	const m = new AccountManager({onNotify: (_title, body) => alerts.push(body)})
+	const a = m.registerAccount('pages', false)
+	const messages = Array.from({length: 401}, (_, i) => incoming('x'+i, String(i), now - i))
+	await (a as any).importHistory({chats: [{id: chat, unreadCount: 401}], messages, contacts: []}, now)
+	const page = m.getMessages(a.id, chat)
+	assert.equal(page.length, 400)
+	assert.equal(m.getMessages(a.id, chat, 800).length, 401)
+	m.setFocus('A', a.id, chat)
+	m.setFocus('B', a.id, other)
+	m.setFocus('A')
+	assert.equal(m.accountView(a).unread, 401)
+	await m.visibleMessages(a.id, chat, page.map(x => x.id))
+	assert.equal(m.accountView(a).unread, 1)
+	a.policy.notifyChats.push(chat, other)
+	await (a as any).onMessage(incoming('onB', 'visible', now, other), true)
+	await (a as any).onMessage(incoming('onA', 'background'), true)
+	assert.deepEqual(alerts, ['background'])
+	assert.equal(m.accountView(a).unread, 3)
+	await m.shutdown()
+})
+
+await test('Read privacy lookup fails closed and retries. Private sync never reports public blue ticks', async () => {
+	const policy = defaultPolicy()
+	policy.receiptAllowlist = [chat]
+	const a = new Account('privacy', () => policy)
+	fakeConnection(a)
+	const types: string[] = []
+	let count = 0
+	Object.assign(a.sock!, {
+		sendReceipts: async (_keys: unknown, type: string) => types.push(type),
+		sendReceipt() {}, sendPresenceUpdate() {},
+		fetchPrivacySettings: async () => {
+			if (!count++) throw new Error('offline')
+			return { readreceipts: 'none' }
+		}
+	})
+	;(a as any).installReceiptGate(a.sock)
+	for (const id of ['one', 'two']) {
+		await (a as any).onMessage(incoming(id, 'read'), true)
+		assert.equal((await a.markRead(chat)).receiptSent, false)
+	}
+	assert.equal(count, 2)
+	assert.deepEqual(types, ['read-self', 'read-self'])
+	await a.disconnect()
+})
+
+await test('One-shot text uses text and waits five seconds after the first read, including restart and LID resolution', async () => {
+	const manager = new AccountManager()
+	const a = manager.registerAccount('once-text', false)
+	const sent = fakeConnection(a)
+	const lid = '334455@lid'
+	const real = Date.now
+	const start = now * 1000
+	try {
+		Date.now = () => start
+		;(a.sock as any).sendMessage = async (jid: string, content: any, opts: any) => {
+			sent.push({jid, content, opts})
+			const key = {fromMe: true, remoteJid: lid, remoteJidAlt: chat, id: opts.messageId}
+			;(a as any).setStatus(key, 3)
+			return {key, messageTimestamp: now, message: {conversation: content.text}}
+		}
+		await manager.send(a.id, lid, 'test', undefined, true)
+		assert.deepEqual(sent[0].content, {text: 'test'})
+		const initial = a.messages.get(chat)![0]
+		assert.equal(initial.status, 'delivered')
+		assert.equal(initial.readDelay, 5000)
+		Date.now = () => start + 60000
+		;(a as any).setStatus(initial.key, 4)
+		await a.disconnect()
+		Date.now = () => start + 64999
+		const b = new Account(a.id, () => a.policy)
+		const out = fakeConnection(b)
+		;(b as any).setStatus(initial.key, 5)
+		assert.equal(b.messages.get(chat)?.length, 1)
+		assert.equal(out.length, 0)
+		Date.now = () => start + 65000
+		;(b as any).scheduleExpiry()
+		await (b as any).pendingRevokes
+		assert.equal(out[0].content.delete.id, initial.id)
+		assert.equal(b.messages.get(chat)?.length, 0)
+		await b.disconnect()
+	} finally {
+		Date.now = real
+		await manager.shutdown()
+	}
+})
+
+await test('Group info separates readers from members lacking receipts and excludes the sender', async () => {
+	const a = new Account('group-info', defaultPolicy)
+	fakeConnection(a)
+	const group = '456789@g.us'
+	const lid = '99999@lid'
+	a.upsertContacts([{id: chat, lid, name: 'Alice'}, {id: other, name: 'Bob'}])
+	a.groups.set(group, {jid: group, subject: 'Study', participantCount: 3})
+	;(a.sock as any).groupMetadata = async () => ({participants: [{id: a.sock!.user!.id}, {id: chat}, {id: other}]})
+	await a.sendText(group, 'team')
+	const msg = a.messages.get(group)![0]
+	;(a as any).recordReceipt(msg.key, {userJid: lid, readTimestamp: now})
+	;(a as any).recordReceipt(msg.key, {userJid: other, receiptTimestamp: now})
+	assert.deepEqual(await a.groupReads(group, msg.id), {read: ['Alice'], waiting: ['Bob']})
+	assert.equal(msg.status, 'delivered')
+	;(a as any).recordReceipt(msg.key, {userJid: other, readTimestamp: now})
+	assert.equal(msg.status, 'read')
+	await assert.rejects(a.groupReads(group, 'missing'))
+	await a.disconnect()
+})
+
+await test('Editing updates the original, resets ticks and persists. Older messages can be hidden here', async () => {
+	const a = new Account('editing', defaultPolicy)
+	fakeConnection(a)
+	await a.sendText(chat, 'before')
+	const m = a.messages.get(chat)![0]
+	;(a as any).setStatus(m.key, 4)
+	let payload: any
+	;(a.sock as any).sendMessage = async (_jid: string, content: any) => {payload = content}
+	await a.editMessage(chat, m.id, 'after')
+	assert.equal(payload.edit.id, m.id)
+	assert.equal(m.text, 'after')
+	assert.equal(m.status, 'sent')
+	await a.disconnect()
+	const b = new Account('editing', defaultPolicy)
+	const edited = b.messages.get(chat)![0]
+	assert.equal(edited.text, 'after')
+	assert.equal(edited.edited, true)
+	edited.ts -= 200000
+	const removal = fakeConnection(b)
+	await assert.rejects(b.editMessage(chat, m.id, 'old'), /closed/)
+	await b.deleteMessage(chat, edited.id)
+	assert.equal(removal[0].content.delete.id, edited.id)
+	await (b as any).onMessage(incoming('local', 'for removal', now - 200000), false)
+	b.hideLocal(chat, 'local')
+	await b.disconnect()
+	const restored = new Account('editing', defaultPolicy)
+	assert.equal(restored.visible(restored.messages.get(chat)!.find(m => m.id === 'local')!), false)
+	assert.equal(restored.visible(restored.messages.get(chat)!.find(m => m.id === edited.id)!), false)
+	await restored.disconnect()
+})
+
+await test('View Once placeholders stay visible. A later complete event upgrades a single bubble', async () => {
+	const m = new AccountManager()
+	const a = m.registerAccount('placeholder', false)
+	const key = {id: 'vo', remoteJid: chat, fromMe: false}
+	await (a as any).queueMessage({key, message: {viewOnceMessageV2: {message: {placeholderMessage: {type: 0}}}}}, true)
+	assert.equal(m.getMessages(a.id, chat)[0].isViewOnce, true)
+	assert.match(m.getMessages(a.id, chat)[0].text, /phone/)
+	;(a as any).downloadIncomingMedia = async (_: unknown, body: any) => body.imageMessage && ({kind: 'image', fileName: 'full.jpg', mimetype: 'image/jpeg', size: 123})
+	await (a as any).queueMessage({key, message: {imageMessage: {caption: 'complete'}}}, true)
+	const rows = m.getMessages(a.id, chat)
+	assert.equal(rows.length, 1)
+	assert.equal(rows[0].media?.size, 123)
+	assert.equal(rows[0].isViewOnce, true)
+	await (a as any).queueMessage({key: {...key, id: 'poll'}, message: {pollCreationMessage: {name: 'test'}}}, true)
+	assert.equal(m.getMessages(a.id, chat)[1].canForward, false)
+	await m.shutdown()
 })
 
 fs.rmSync(tmpDir, { recursive: true, force: true })

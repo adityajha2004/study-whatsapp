@@ -25,12 +25,13 @@ Your own account is required; no WhatsApp login is included in the download. Thi
 
 - The app runs locally on your PC and connects to WhatsApp through Baileys. Keep the app open to receive updates.
 - Use the **Rules & Settings** button (gear icon) to change Study Mode, call alerts, read receipts, and promotion filtering. **Alerts** and **Timer** are in the chat header. Read [what each control does](README.md#what-you-can-do) before using timers or View Once.
+- Use **Rules & Settings → Test notification**. If Windows stays silent, open **Settings → System → Notifications**, check both the main switch and WhatsApp X banners, and check Do not disturb. Keep the app running or minimized.
 - Calls are alerted or silenced here; answer an allowed call on your phone or official WhatsApp Desktop.
 - Files, messages, and login keys are saved on **your PC** in `%APPDATA%\WhatsApp X\data`. Upgrades reuse existing `%APPDATA%\Study WhatsApp\data` or `%APPDATA%\study-whatsapp\data` folders. Treat these folders as private. Do not upload it, include it in a ZIP, or send it to another tester.
 
 ### Update, unlink, or remove
 
-- **Update:** Download the newer installer from the Releases page and run it. Your local account data is kept in your Windows profile.
+- **Update:** Close WhatsApp X and securely back up its private data folder first. Download the newer installer from the Releases page and run it. Your local account data is kept in your Windows profile.
 - **Unlink an account:** In the app's **Rules & Settings**, select **Unlink** for that account. If the account is not connected, choose **Remove** instead, which also deletes its saved messages from this PC. You can also remove this PC from **Linked devices** in WhatsApp on your phone.
 - **Uninstall the app:** Open **Windows Settings → Apps → Installed apps**, find **WhatsApp X**, and choose **Uninstall**. Uninstalling does not necessarily erase your private account data. To remove it too, first unlink the device from WhatsApp on your phone, close the app, then press **Win + R**, open the profile folder listed above, verify it belongs to this app and delete it. This permanently deletes its local messages, media, and login keys.
 

@@ -734,7 +734,7 @@ button {
 }
 .ticks {
 	font-size: 12px;
-	letter-spacing: -2px;
+	letter-spacing: -1px;
 	padding-right: 2px;
 }
 .ticks.read {
@@ -1008,7 +1008,8 @@ button {
 	width: 248px;
 	height: 248px;
 }
-.modal input {
+.modal textarea { resize: vertical; color: var(--text); font: inherit; }
+.modal textarea, .modal input {
 	width: 100%;
 	background: var(--bg-input);
 	border: 1px solid var(--border);

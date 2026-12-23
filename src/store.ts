@@ -3,6 +3,9 @@ import path from 'node:path'
 
 export type LogStream =
 	| 'messages'
+	| 'edits'
+	| 'media-updates'
+	| 'hidden-local'
 	| 'held'
 	| 'calls'
 	| 'receipts'
